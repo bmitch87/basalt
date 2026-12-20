@@ -18,7 +18,7 @@ void test_attend_and_q8_parity(cudaStream_t st) {
     const size_t q8_bytes = basalt::kernels::native_q8_1_bytes(kHeads * kSdsaHeadDim, 16);
     void *d_q8_fused = zeros<uint8_t>(q8_bytes), *d_q8_ref = zeros<uint8_t>(q8_bytes);
 
-    for (KvFmt fmt : {KvFmt::Fp8, KvFmt::Int8, KvFmt::Bf16}) {
+    for (KvFmt fmt : {KvFmt::Fp8, KvFmt::Int8, KvFmt::Bf16, KvFmt::Nvfp4}) {
         SdsaCache cache{};
         cache.fmt = fmt;
         cache.kv = zeros<uint8_t>((size_t) n_keys * kv_row_bytes(fmt));
@@ -154,6 +154,12 @@ void test_attend_and_q8_parity(cudaStream_t st) {
             if (fmt == KvFmt::Bf16) {
                 const uint16_t* bp = reinterpret_cast<const uint16_t*>(row) + part * kSdsaHeadDim;
                 for (int d = 0; d < kSdsaHeadDim; ++d) out_v[d] = (double) host_bf16(bp[d]);
+            } else if (fmt == KvFmt::Nvfp4) {
+                for (int d = 0; d < kSdsaHeadDim; ++d) {
+                    const uint8_t b = row[part * 128 + d / 2];
+                    out_v[d] = e2m1((d & 1) ? b >> 4 : b & 15) * host_e4m3(row[256 + part * 16 + d / 16]);
+                }
+                hadamard256(out_v);
             } else {
                 float sc[4];
                 std::memcpy(sc, row + 2 * kSdsaHeadDim, sizeof(sc));
@@ -235,7 +241,7 @@ void test_attend_h8_parity(cudaStream_t st) {
     float *o8 = zeros<float>((size_t) kRows * kH8 * kSdsaHeadDim), *o16 = zeros<float>((size_t) kRows * kH16 * kSdsaHeadDim);
     float *or8 = zeros<float>((size_t) kRows * kH8 * kSdsaHeadDim), *or16 = zeros<float>((size_t) kRows * kH16 * kSdsaHeadDim);
     void* scr = zeros<uint8_t>(std::max(attn_scratch_bytes(kRows, kH8, kTop, n_keys), attn_scratch_bytes(kRows, kH16, kTop, n_keys)));
-    for (KvFmt fmt : {KvFmt::Fp8, KvFmt::Int8, KvFmt::Bf16}) {
+    for (KvFmt fmt : {KvFmt::Fp8, KvFmt::Int8, KvFmt::Bf16, KvFmt::Nvfp4}) {
         SdsaCache c{}; c.fmt = fmt; c.kv = zeros<uint8_t>((size_t) n_keys * kv_row_bytes(fmt));
         kv_store(dk, dv, kSdsaHeadDim, d_all, (int) n_keys, c, st);
         sdsa_attend(dq8, kH8 * kSdsaHeadDim, d_qpos, d_sel, kRows, kH8, kTop, scale, c, n_keys, scr, o8, st);
@@ -258,6 +264,12 @@ void test_attend_h8_parity(cudaStream_t st) {
             if (fmt == KvFmt::Bf16) {
                 const uint16_t* bp = reinterpret_cast<const uint16_t*>(row) + part * kSdsaHeadDim;
                 for (int d = 0; d < kSdsaHeadDim; ++d) out_v[d] = (double) host_bf16(bp[d]);
+            } else if (fmt == KvFmt::Nvfp4) {
+                for (int d = 0; d < kSdsaHeadDim; ++d) {
+                    const uint8_t b = row[part * 128 + d / 2];
+                    out_v[d] = e2m1((d & 1) ? b >> 4 : b & 15) * host_e4m3(row[256 + part * 16 + d / 16]);
+                }
+                hadamard256(out_v);
             } else {
                 float sc[4];
                 std::memcpy(sc, row + 2 * kSdsaHeadDim, sizeof(sc));

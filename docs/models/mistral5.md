@@ -306,7 +306,7 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
   the previous three identify a unique next numeric token, and three completed rows can identify a table's input
   columns in the last 4,096 prompt tokens (the mapping must be unique and agree with the start of any unfinished
   row). The model verifies every token and keeps only the matching prefix. Sampling and grammars keep the ordinary window.
-- `--kv fp8|int8`: the attention cache's rows (default fp8).
+- `--kv fp8|int8|nvfp4`: the attention cache's rows (default fp8).
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).
 
