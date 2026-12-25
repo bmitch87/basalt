@@ -63,6 +63,7 @@ struct RowSpans {
     const int32_t* cells = nullptr;
     int cells_stride = 0;
     const int32_t* fill = nullptr;
+    bool host_kv = false;
 };
 
 /// o_lat[t][h][c] = sum_j softmax_j(scale * qcur[t][h] . cache[cell_j]) * cache[cell_j][c] for c < rank, j < counts[t], where the

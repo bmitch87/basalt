@@ -333,6 +333,30 @@ __device__ __forceinline__ int span_cell(const RowSpans& r, int ring, int t, int
     return ring ? (first + j) % ring : first + j;
 }
 
+// Gather each row's selected sparse latent KV rows from host VMM into a contiguous GDDR7 scratch buffer once per layer,
+// using coalesced 16-byte warp bursts so all head groups and both score/PV passes read from VRAM instead of PCIe.
+template <int RowBytes>
+__global__ void gather_kv_kernel(const uint8_t* __restrict__ cache, RowSpans r, int ring, int max_cells,
+                                 uint8_t* __restrict__ dst, int32_t* __restrict__ dst_firsts) {
+    static_assert(RowBytes % 16 == 0, "row bytes must be 16-byte aligned");
+    constexpr int kVec = RowBytes / 16;
+    const int c = blockIdx.x, t = blockIdx.y, tid = threadIdx.x;
+    if (c == 0 && tid == 0) dst_firsts[t] = t * max_cells;
+    const int n = r.counts[t];
+    const int j0 = c * mqa::kChunk;
+    if (j0 >= n) return;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int nwarps = blockDim.x >> 5;
+    for (int i = warp; i < mqa::kChunk; i += nwarps) {
+        const int j = j0 + i;
+        if (j >= n) break;
+        const int src_cell = span_cell(r, ring, t, j);
+        const uint4* src4 = reinterpret_cast<const uint4*>(cache + (size_t) src_cell * RowBytes);
+        uint4* dst4 = reinterpret_cast<uint4*>(dst + ((size_t) t * max_cells + j) * RowBytes);
+        for (int v = lane; v < kVec; v += 32) dst4[v] = src4[v];
+    }
+}
+
 // A block per (chunk of mqa::kChunk cells, HB heads, row): the chunk's scores, softmax statistics and weighted sum into the
 // workspace; the last of a (row, head group)'s chunks to finish merges them with the sink into o_lat, in chunk order (the
 // same bits whichever block is last). The counters return to zero.
@@ -878,23 +902,48 @@ void attend_impl(const float* qcur, const C* cache, const RowSpans& r, int n_tok
     if (max_ch > kMaxChunks) throw std::invalid_argument("mla_attend: more than 8,192 cells a row");
     int* counters = (int*) work;
     float* ml = (float*) ((char*) work + counters_bytes(a.heads));
+    const uint8_t* att_cache = (const uint8_t*) cache;
+    int att_ring = ring;
+    RowSpans rt_base = r;
+    int32_t* gather_firsts = nullptr;
+    uint8_t* gather_buf = nullptr;
+    if constexpr (R::kRowBytes <= 1152) {
+        if (r.host_kv) {
+            const size_t ml_op_bytes = ((size_t) std::min(n_tok, kAttTok) * a.heads * max_ch * (mqa::kLatent + 2) * sizeof(float) + 255) & ~(size_t) 255;
+            uint8_t* gptr = (uint8_t*) ml + ml_op_bytes;
+            gather_firsts = reinterpret_cast<int32_t*>(gptr);
+            gather_buf = gptr + 256;
+        }
+    }
     for (int t0 = 0; t0 < n_tok; t0 += kAttTok) {
         const int T = std::min(kAttTok, n_tok - t0);
         float* op = ml + (size_t) T * a.heads * max_ch * 2;
-        RowSpans rt = r;
+        RowSpans rt = rt_base;
         rt.firsts = r.firsts + t0;
         rt.counts = r.counts + t0;
         if (r.fill) rt.fill = r.fill + t0;
         if (r.cells) rt.cells = r.cells + (size_t) t0 * r.cells_stride;
+        if constexpr (R::kRowBytes <= 1152) {
+            if (r.host_kv) {
+                gather_kv_kernel<R::kRowBytes><<<dim3(max_ch, T), 256, 0, st>>>(
+                    (const uint8_t*) cache, rt, ring, max_cells, gather_buf, gather_firsts);
+                att_cache = gather_buf;
+                att_ring = 0;
+                rt.firsts = gather_firsts;
+                rt.cells = nullptr;
+                rt.fill = nullptr;
+                rt.host_kv = false;
+            }
+        }
         const float* q = qcur + (size_t) t0 * a.heads * (mqa::kLatent + 64);
         float* o = o_lat + (size_t) t0 * a.heads * mqa::kLatent;
         // 8 heads a block while the launch fits one block per SM, else 16; the heads of a block share no sums, so both give
         // the same bits
         if (max_ch * (a.heads / 8) * T <= sm_count() || a.heads % 16)
-            attend_kernel<R, 8><<<dim3(max_ch, a.heads / 8, T), mqa::kThreads, 0, st>>>(q, (const uint8_t*) cache, rt, ring, sinks, a.heads, a.scale,
+            attend_kernel<R, 8><<<dim3(max_ch, a.heads / 8, T), mqa::kThreads, 0, st>>>(q, att_cache, rt, att_ring, sinks, a.heads, a.scale,
                                                                                         max_ch, ml, op, counters, o);
         else
-            attend_kernel<R, 16><<<dim3(max_ch, a.heads / 16, T), mqa::kThreads, 0, st>>>(q, (const uint8_t*) cache, rt, ring, sinks, a.heads, a.scale,
+            attend_kernel<R, 16><<<dim3(max_ch, a.heads / 16, T), mqa::kThreads, 0, st>>>(q, att_cache, rt, att_ring, sinks, a.heads, a.scale,
                                                                                           max_ch, ml, op, counters, o);
     }
     if (!stream) cudaStreamSynchronize(nullptr);
@@ -935,7 +984,11 @@ void q8_0_heads_gemv(const void* w, const float* x, int x_head_stride, int x_tok
 }
 
 size_t mla_attend_work_bytes(int heads, int max_cells, int max_rows) {
-    return counters_bytes(heads) + (size_t) std::min(max_rows, kAttTok) * heads * chunks_of(max_cells) * (mqa::kLatent + 2) * sizeof(float);
+    const int T = std::min(max_rows, kAttTok);
+    const size_t ml_op = ((size_t) T * heads * chunks_of(max_cells) * (mqa::kLatent + 2) * sizeof(float) + 255) & ~(size_t) 255;
+    // Room at the tail for gather_kv_kernel (firsts + gathered sparse rows up to FP16 width, 1152 B/row).
+    const size_t gather = 256 + ((size_t) T * std::max(1, max_cells) * (size_t) (576 * 2) + 255) & ~(size_t) 255;
+    return counters_bytes(heads) + ml_op + gather;
 }
 
 void mla_prepare(const float* q, const float* q_abs, const float* kv_raw, const float* kv_norm, const MlaArgs& a, int pos0,

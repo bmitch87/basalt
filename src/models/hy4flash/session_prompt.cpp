@@ -59,8 +59,10 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
         want = std::max(kMaxWindow, total);
     } else {
         // 32k chunks at up to 128k tokens; above that the attention inside a chunk is the cost, and above
-        // 262,144 per slot a ~15k-row chunk faults in the NVFP4 moe-down launch (8k there).
-        const int cap = m_.context() > 262144 ? 8192 : (total > 131072 ? 16384 : kMaxChunk);
+        // 262,144 per slot a ~15k-row chunk faults in the NVFP4 moe-down launch (keep 8k for NVFP4, allow 16k otherwise).
+        const bool any_nvfp4 = std::any_of(m_.pack().experts.begin(), m_.pack().experts.end(),
+                                           [](const ExpertLayer& e) { return e.gu_type == kTypeNvfp4 || e.d_type == kTypeNvfp4; });
+        const int cap = (m_.context() > 262144 && any_nvfp4) ? 8192 : (m_.context() > 262144 || total > 131072 ? 16384 : kMaxChunk);
         while (want < total && want < cap) want *= 2;
         want = std::min(want, cap);
     }
@@ -116,10 +118,17 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
     for (int R = want; R >= (floor_R ? floor_R : kMaxWindow); R /= 2)
         if (make_bufs(big_, R, err)) {
             use(big_);
+            size_t fb = 0, tb = 0;
+            basalt::core::gpu_mem_info(&fb, &tb);
+            basalt::log::info("basalt hy4flash", "prompt chunk %d rows (free %.0f MiB after big_)", R, (double) fb / 1048576.0);
             if (ringed && !ring_open(ring_target_cap(R), true))
-                basalt::log::info("basalt hy4flash", "cannot open the expert ring (%.1f GB): the prompt stages its experts per layer",
-                                  (double) expert_ring_bytes(ring_target_cap(R)) / 1e9);
+                basalt::log::info("basalt hy4flash", "cannot open the expert ring (%.1f GB, chunk %d rows): the prompt stages its experts per layer",
+                                  (double) expert_ring_bytes(ring_target_cap(R)) / 1e9, R);
             return true;
+        } else {
+            size_t fb = 0, tb = 0;
+            basalt::core::gpu_mem_info(&fb, &tb);
+            basalt::log::info("basalt hy4flash", "prompt chunk %d rows did not fit (free %.0f MiB)", R, (double) fb / 1048576.0);
         }
     if (tier_) {
         std::string e;

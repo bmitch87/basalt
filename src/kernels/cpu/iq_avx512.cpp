@@ -66,7 +66,8 @@ inline void iq1s_row_dot(const uint8_t* row, int nb, const block_q8_K* const* y,
     const __m512i zero = _mm512_setzero_si512();
     for (int i = 0; i < nb; ++i) {
         const uint8_t* blk = row + (size_t) i * sizeof(block_iq1_s);
-        _mm_prefetch((const char*) blk + prefetch_ahead, _MM_HINT_T0);
+        _mm_prefetch((const char*) blk + prefetch_ahead, _MM_HINT_NTA);
+        _mm_prefetch((const char*) blk + prefetch_ahead + 64, _MM_HINT_NTA);
         const __m128i qh = _mm_loadu_si128((const __m128i*) (blk + 34));
         // per group scale 2 * ((qh >> 12) & 7) + 1 (int16 lanes 0..7, values 1..15) and the sign of the delta term
         const __m128i ls = _mm_add_epi16(_mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(qh, 12), _mm_set1_epi16(7)), 1), _mm_set1_epi16(1));
@@ -134,7 +135,8 @@ inline void row_dot_exact(const uint8_t* row, int nb, const block_q8_K* const* y
     const __m512i zero = _mm512_setzero_si512();
     for (int i = 0; i < nb; ++i) {
         const uint8_t* blk = row + (size_t) i * Fmt<TY>::bytes;
-        _mm_prefetch((const char*) blk + prefetch_ahead, _MM_HINT_T0);
+        _mm_prefetch((const char*) blk + prefetch_ahead, _MM_HINT_NTA);
+        _mm_prefetch((const char*) blk + prefetch_ahead + 64, _MM_HINT_NTA);
         __m512i acc[NT];
         for (int t = 0; t < NT; ++t) acc[t] = zero;
         for (int j = 0; j < 4; ++j) {
@@ -164,7 +166,8 @@ inline void iq1m_row_dot(const uint8_t* row, int nb, const block_q8_K* const* y,
     for (int t = 0; t < NT; ++t) accum1[t] = accum2[t] = _mm256_setzero_ps();
     for (int i = 0; i < nb; ++i) {
         const block_iq1_m* blk = (const block_iq1_m*) (row + (size_t) i * sizeof(block_iq1_m));
-        _mm_prefetch((const char*) blk + prefetch_ahead, _MM_HINT_T0);
+        _mm_prefetch((const char*) blk + prefetch_ahead, _MM_HINT_NTA);
+        _mm_prefetch((const char*) blk + prefetch_ahead + 64, _MM_HINT_NTA);
         uint16_t sc[4];
         std::memcpy(sc, blk->scales, 8);
         iq1m_scale_t scale;
