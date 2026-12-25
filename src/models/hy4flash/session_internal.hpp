@@ -725,6 +725,15 @@ private:
     std::array<core::PooledKv, 2> pk_;     // each card's caches and slot state, backed from the card's KV pool
     int64_t backed_ = 0;   // positions every card's memory is backed for
     int64_t cells_valid_ = 0;
+    // --kv-resident host: reusable VRAM staging buffer for one sparse layer's latent KV during prompt prefill.
+    uint8_t* kv_stage_ = nullptr;
+    size_t kv_stage_cap_ = 0;
+    cudaStream_t kv_copy_ = nullptr;
+    cudaEvent_t kv_src_ready_ = nullptr, kv_copied_ = nullptr;
+    int kv_staged_layer_ = -1;
+    bool kv_copy_pending_ = false;
+    uint8_t* stage_kv_begin(int layer, const uint8_t* src, int64_t rows, cudaStream_t st);
+    void stage_kv_wait(cudaStream_t st);
     std::vector<int32_t> hist_, picks_;
     core::HeadDraws draws_;                // the request's bias and the requests on the head rows, on the head card
     int* d_hist_ = nullptr;

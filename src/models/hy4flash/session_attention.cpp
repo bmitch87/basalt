@@ -145,6 +145,8 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
         else if (packed) mla_prepare(q_, qabs_, kvraw_, kvn, a, (int) pos0, R, ring, qcur_, cache, stream_);
         else if (f32()) mla_prepare(q_, qabs_, kvraw_, kvn, a, (int) pos0, R, ring, qcur_, (float*) cache, stream_);
         else mla_prepare(q_, qabs_, kvraw_, kvn, a, (int) pos0, R, ring, qcur_, (uint16_t*) cache, stream_);
+        if (!swa && m_.kv_host_vmm() && !swa_steps)
+            stage_kv_begin(l, cache, pos0 + R, stream_);   // overlap sequential PCIe copy with indexer() below
     }
     if (diag(l) && f32() && !swa) {   // the inputs of the attention, for the reference's tensors (fp32 caches only)
         const uint8_t* cache = cache_[(size_t) l];
@@ -199,6 +201,10 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
         const float* sinks = F(l, "attn_sinks.weight");
         each_seg(pos0, R, [&](const Seg& sg) {
             const uint8_t* cache = sg.s->cache_[(size_t) l];
+            if (!swa && !win(R) && m_.kv_host_vmm() && sg.s == this && kv_staged_layer_ == l && kv_stage_) {
+                stage_kv_wait(stream_);
+                cache = kv_stage_;
+            }
             RowSpans rs;
             rs.firsts = meta_d_ + sg.row0;
             rs.counts = meta_d_ + arows_ + sg.row0;
