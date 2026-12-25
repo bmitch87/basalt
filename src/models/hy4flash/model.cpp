@@ -558,8 +558,8 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
         d.type = t.type;
         d.bytes = t.bytes;
         d.shape = t.shape;
-        // the output head: the pack's BF16 rows rounded to Q8_0 as they load, read by the target and the drafts alike
-        const bool head_q8 = name == "output.weight";
+        // the output head: if the pack stores BF16 rows, round them to Q8_0 as they load (pre-quantized Q8_0 packs load as-is)
+        const bool head_q8 = name == "output.weight" && t.type != kTypeQ8_0;
         if (head_q8) {
             if (t.type != kTypeBF16 || t.shape.size() != 2 || t.shape[0] % 32 != 0)
                 return {model::Status::Error, "hy4flash: output.weight is not BF16 rows of whole Q8_0 blocks"};
@@ -639,7 +639,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
                 OnDevice here(card_device(c));
                 size_t free_b = 0, total_b = 0;
                 basalt::core::gpu_mem_info(&free_b, &total_b);
-                const ctxp::Plan p = ctxp::plan_context(want, g.context_length, free_b, sparse, kv_row_);
+                const ctxp::Plan p = ctxp::plan_context(want, g.context_length, free_b, sparse, kv_row_, req.kv_host_vmm);
                 if (!p.error.empty())
                     return {model::Status::Error, "hy4flash: card " + std::to_string(c) + ": " + p.error};
                 least = least == 0 ? p.context : std::min(least, p.context);
@@ -650,7 +650,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
             basalt::core::gpu_mem_info(&free_b, &total_b);
             int sparse = 0;
             for (int l = 0; l < g.n_layers; ++l) sparse += !g.swa[(size_t) l];
-            const ctxp::Plan p = ctxp::plan_context(want, g.context_length, free_b, sparse, kv_row_);
+            const ctxp::Plan p = ctxp::plan_context(want, g.context_length, free_b, sparse, kv_row_, req.kv_host_vmm);
             if (!p.error.empty()) return {model::Status::Error, "hy4flash: " + p.error};
             ctx_ = p.context;
         }
