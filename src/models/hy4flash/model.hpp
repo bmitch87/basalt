@@ -152,6 +152,9 @@ public:
     int head_card() const { return cut_ > 0 ? 1 : 0; }
     /// Sparse latent row format, shared by the target and drafter.
     KvRow cache_format() const { return kv_row_; }
+    /// --kv-resident host: back the sparse latent rows in pinned host RAM mapped via NVIDIA host NUMA VMM, keeping the
+    /// small pooled indexer keys in VRAM.
+    bool kv_host_vmm() const { return flags_.kv_host_vmm; }
     /// --kv f32 (diagnostic): every latent row as fp32, the reference's own precision.
     bool cache_f32() const { return kv_row_ == KvRow::F32; }
     /// --diag-rows: the rows of one forward call of a prompt (0: the largest the session takes).

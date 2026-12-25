@@ -126,6 +126,7 @@ public:
 
     // --kv (the sparse layers' latent rows, fp16 by default), --ple-io (Engram table reads) and, DFLY HOOK, --spec and its companions as DeepSeek's
 
+    bool kv_resident_host() const override { return true; }
     model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"int8", true}, {"nvfp4", true}, {"f32"}}; }
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {

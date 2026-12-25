@@ -169,10 +169,11 @@ bool Session::init_card(int card, std::string& err) {
     // keys over the whole context, backed as the conversation grows, and the slot's state (the window layers' rings, the
     // indexer's rows of the last positions, on the head card its logits) as one region backed with its first position
     core::PooledKv& pk = pk_[(size_t) card];
+    const bool host_vmm = m_.kv_host_vmm();
     for (int l = 0; ok && l < g_.n_layers; ++l) {
         if (m_.card_of(l) != card || g_.swa[(size_t) l]) continue;
-        cache_[(size_t) l] = (uint8_t*) pk.add((uint64_t) sparse_row_bytes(), ctx, err);
-        ipool_[(size_t) l] = (uint16_t*) pk.add(pool_cell(), ctx, err);
+        cache_[(size_t) l] = (uint8_t*) pk.add((uint64_t) sparse_row_bytes(), ctx, err, /*host_vmm=*/host_vmm);
+        ipool_[(size_t) l] = (uint16_t*) pk.add(pool_cell(), ctx, err, /*host_vmm=*/false);
         if (!cache_[(size_t) l] || !ipool_[(size_t) l]) return false;
     }
     {
@@ -415,13 +416,15 @@ core::KvFloorShape Hy4Model::kv_floor_shape(int card) const {
     int sparse = 0;   // the card's sparse layers: each a latent cache and a pooled-key cache over the whole context
     for (int l = 0; l < g.n_layers; ++l) sparse += card_of(l) == card && !g.swa[(size_t) l];
     const int64_t ctx = context();
+    const bool host_vmm = kv_host_vmm();
     core::KvFloorShape s;
     s.label = cards() > 1 ? "CUDA" + std::to_string(card_device(card)) : std::string();
     s.plan.slots = sessions();
     s.plan.context = ctx;
     s.plan.conv = [=](int64_t p) {
         const uint64_t q = (uint64_t) std::min(p, ctx);
-        return core::kv_pages(fixed, gran) + (uint64_t) sparse * (core::kv_pages(q * row, gran) + core::kv_pages(q * key, gran));
+        const uint64_t latent = host_vmm ? 0 : core::kv_pages(q * row, gran);
+        return core::kv_pages(fixed, gran) + (uint64_t) sparse * (latent + core::kv_pages(q * key, gran));
     };
     s.after = core::ExpertTier::least_free(tier_spec(card), expert_tier_reserve());   // the tier's staging is pinned host memory
     return s;

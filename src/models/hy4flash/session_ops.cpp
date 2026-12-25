@@ -104,6 +104,10 @@ void Session::q8p_mmvq_pair(const DevTensor* a, const DevTensor* b, const void* 
 
 // y[r] = W x[r] for R rows, 8 at a time: a row's product does not depend on the rows beside it
 void Session::gemm(const DevTensor* w, const float* x, float* y, int n_in, int n_out, int R) {
+    if (w->type == 0) {   // F32 tensors (e.g. Maya's indexer projections): exact FP32 product
+        f32_gemm_rows(x, static_cast<const float*>(w->ptr), n_out, n_in, 1.0f, R, y, stream_);
+        return;
+    }
     namespace mmq = basalt::prefill::mmq;
     namespace q8 = basalt::prefill::q8;
     if (!win(R) && q8_ok(w, n_in, n_out, R)) {
@@ -232,6 +236,10 @@ void Session::gemm_n(const DevTensor* w, float* y, int n_out, int R) {
             return;
         }
         return gemm(w, xn_, y, g_.n_embd, n_out, R);
+    }
+    if (w->type == 0) {
+        f32_gemm_rows(xn_, static_cast<const float*>(w->ptr), n_out, g_.n_embd, 1.0f, R, y, stream_);
+        return;
     }
     if (w->q8_planes) q8p_mmvq(w, xq_n_, y, g_.n_embd, n_out, R);
     else bk::native_mmvq(w->type, w->ptr, xq_n_, y, g_.n_embd, n_out, R, stream_);   // a batch window's in tiles of 8 columns
