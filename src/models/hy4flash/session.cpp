@@ -56,6 +56,13 @@ Session::~Session() {
         sc_.reset();
     }
     set_card(0);
+    if (kv_copy_) cudaStreamSynchronize(kv_copy_);
+    if (kv_src_ready_) cudaEventDestroy(kv_src_ready_);
+    if (kv_copied_) cudaEventDestroy(kv_copied_);
+    if (kv_copy_) cudaStreamDestroy(kv_copy_);
+    if (kv_stage_) cudaFree(kv_stage_);
+    kv_stage_ = nullptr;
+    kv_stage_cap_ = 0;
     file_close();
     platform::free_aligned(cpu_act_);
     cpu_act_ = nullptr;
@@ -448,6 +455,61 @@ core::KvFloorShape Hy4Model::kv_floor_shape(int card) const {
     };
     s.after = core::ExpertTier::least_free(tier_spec(card), expert_tier_reserve());   // the tier's staging is pinned host memory
     return s;
+}
+
+uint8_t* Session::stage_kv_begin(int layer, const uint8_t* src, int64_t rows, cudaStream_t st) {
+    kv_copy_pending_ = false;
+    kv_staged_layer_ = -1;
+    if (!src || rows <= 0 || !m_.kv_host_vmm()) return nullptr;
+    if (!kv_copy_ && cudaStreamCreateWithFlags(&kv_copy_, cudaStreamNonBlocking) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    if (!kv_src_ready_ && cudaEventCreateWithFlags(&kv_src_ready_, cudaEventDisableTiming) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    if (!kv_copied_ && cudaEventCreateWithFlags(&kv_copied_, cudaEventDisableTiming) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    const size_t need = (size_t) rows * (size_t) sparse_row_bytes();
+    if (need > kv_stage_cap_) {
+        if (kv_stage_) {
+            (void) cudaStreamSynchronize(st);
+            (void) cudaStreamSynchronize(kv_copy_);
+            cudaFree(kv_stage_);
+            kv_stage_ = nullptr;
+            kv_stage_cap_ = 0;
+        }
+        size_t free_b = 0, total_b = 0;
+        if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return nullptr;
+        const size_t cap = std::min<size_t>(std::max<size_t>(need, 16ull << 20), (size_t) m_.context() * (size_t) sparse_row_bytes());
+        const size_t keep = 128ull << 20;
+        if (free_b <= keep || need > free_b - keep) return nullptr;
+        const size_t alloc = cap <= free_b - keep ? cap : need;
+        if (cudaMalloc(&kv_stage_, alloc) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return nullptr;
+        }
+        kv_stage_cap_ = alloc;
+    }
+    if (cudaEventRecord(kv_src_ready_, st) != cudaSuccess ||
+        cudaStreamWaitEvent(kv_copy_, kv_src_ready_, 0) != cudaSuccess ||
+        cudaMemcpyAsync(kv_stage_, src, need, cudaMemcpyDefault, kv_copy_) != cudaSuccess ||
+        cudaEventRecord(kv_copied_, kv_copy_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    kv_staged_layer_ = layer;
+    kv_copy_pending_ = true;
+    return kv_stage_;
+}
+
+void Session::stage_kv_wait(cudaStream_t st) {
+    if (!kv_copy_pending_) return;
+    (void) cudaStreamWaitEvent(st, kv_copied_, 0);
+    kv_copy_pending_ = false;
 }
 
 }  // namespace basalt::models::hy4flash
