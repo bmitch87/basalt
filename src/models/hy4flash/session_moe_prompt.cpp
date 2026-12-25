@@ -159,7 +159,8 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
     const double t2 = now_ms();
     t_build_ms_ += t2 - t1;
     const int buf = tl & 1;
-    const bool pinned_host = h_tok_[buf] && h_bnd_[buf] && h_map_[buf] && h_w_gu_[buf] && h_w_dn_[buf];
+    const bool pinned_host = (!ringed || (tier_ && tier_->all_on_main())) &&
+                             h_tok_[buf] && h_bnd_[buf] && h_map_[buf] && h_w_gu_[buf] && h_w_dn_[buf];
     if (pinned_host) cudaEventSynchronize(h_done_[buf]);
     int32_t* const map_h = pinned_host ? h_map_[buf] : (map_h_.resize(n_pairs), map_h_.data());
     size_t bnd_off = 0, ptr_off = 0;

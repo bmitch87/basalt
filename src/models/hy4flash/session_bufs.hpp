@@ -18,8 +18,8 @@ namespace basalt::models::hy4flash {
 namespace session_bufs_detail {
 
 constexpr int kRowWidth = 576;                 // a cache row: 512 latent values and 64 rotated
-constexpr int kAttRows = 2048;                 // rows of one attention step inside a chunk (the rings are sized for it)
-constexpr int kStageExperts = 16;              // experts of one prompt launch (a blob each in staging, or pointer array on VRAM)
+constexpr int kAttRows = 1024;                 // rows of one attention step inside a chunk (the rings are sized for it)
+constexpr int kStageExperts = 64;              // experts of one prompt launch (a blob each in staging, or pointer array on VRAM)
 constexpr int kZeroCopyRows = 6144;            // row cap per zero-copy launch so xq1_/xq2_ (~11 MB) stay L2-resident across MMQ tiles
 constexpr int kMmqTile = 128;                  // the widest column tile of an MMQ product
 constexpr int kLaunchRows = 32768;              // most (row, expert) pairs of one prompt launch

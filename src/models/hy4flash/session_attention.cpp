@@ -201,9 +201,11 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
         const float* sinks = F(l, "attn_sinks.weight");
         each_seg(pos0, R, [&](const Seg& sg) {
             const uint8_t* cache = sg.s->cache_[(size_t) l];
+            bool staged = false;
             if (!swa && !win(R) && m_.kv_host_vmm() && sg.s == this && kv_staged_layer_ == l && kv_stage_) {
                 stage_kv_wait(stream_);
                 cache = kv_stage_;
+                staged = true;
             }
             RowSpans rs;
             rs.firsts = meta_d_ + sg.row0;
@@ -212,6 +214,7 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
                 rs.cells = icells_ + (size_t) sg.row0 * cells_stride_;
                 rs.cells_stride = cells_stride_;
                 rs.fill = meta_d_ + 2 * arows_ + sg.row0;
+                rs.host_kv = m_.kv_host_vmm() && !staged;
             }
             const float* qc = qcur_ + (size_t) sg.row0 * H * kRowWidth;
             float* ol = olat_ + (size_t) sg.row0 * H * rank;

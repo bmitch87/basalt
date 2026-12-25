@@ -218,10 +218,13 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
     b.cur = f((int64_t) R * E); b.xn = f((int64_t) R * E); b.attn = f((int64_t) R * E);
     b.e = b.cur; b.mlp = b.attn; b.mlp2 = b.xn;
     b.attn_raw = f((int64_t) A * E);
-    b.qa = f((int64_t) A * g_.q_lora); b.qan = f((int64_t) A * g_.q_lora); b.q = f((int64_t) A * max_heads_ * g_.qk_dim);
+    b.qa = f((int64_t) A * g_.q_lora); b.qan = f((int64_t) A * g_.q_lora);
+    // q_ is dead once mla_prepare finishes; olat_ and qabs_ never overlap (in swa_steps, each step consumes qabs_[s0]
+    // before writing olat_[s0]). Aliasing saves ~335+ MiB of prompt workspace at A = 2048 so larger chunks fit.
+    b.q = f((int64_t) A * max_heads_ * std::max(g_.qk_dim, g_.v_dim));
     b.kvraw = f((int64_t) A * kRowWidth); b.qabs = f((int64_t) A * max_heads_ * g_.kv_lora);
-    b.qcur = f((int64_t) A * max_heads_ * kRowWidth); b.olat = f((int64_t) A * max_heads_ * g_.kv_lora);
-    b.vout = f((int64_t) A * max_heads_ * g_.v_dim); b.gate = f((int64_t) A * max_heads_ * g_.v_dim);
+    b.qcur = f((int64_t) A * max_heads_ * kRowWidth); b.olat = b.qabs;
+    b.vout = b.q; b.gate = f((int64_t) A * max_heads_ * g_.v_dim);
     b.ik = f((int64_t) A * g_.idx_dim); b.ikn = f((int64_t) A * g_.idx_dim); b.ivt = f((int64_t) A * g_.idx_dim);
     b.igt = f((int64_t) A * g_.idx_dim); b.iq = f((int64_t) A * g_.idx_heads * g_.idx_dim); b.iw = f((int64_t) A * g_.idx_heads);
     b.icells = (int32_t*) f((int64_t) A * cells_stride_);
@@ -281,12 +284,12 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
     }
     b.h_e = map_pin((int64_t) R * E, b.d_e);
     b.h_evalid = map_pin(R, b.d_evalid);
-    // The pinned staging that reads the experts' VRAM pointers zero-copy only pays when every expert is on the main
-    // card; with a RAM or peer tier the ring already stages them, and the pinned path stalls the layer behind its
-    // router ids (measured: Hy4 16K prefill 4096 -> 2950 tok/s). A pack with STQ layers needs the same staging for
-    // its dequant path's ids even where no MMQ product exists.
-    const bool prompt_mmq =
-        R > kMaxWindow && (basalt::prefill::mmq::built() || m_.has_stq_layers()) && tier_ && tier_->all_on_main();
+    // The pinned staging that reads the experts' VRAM pointers zero-copy avoids D2D staging copies and put_i32 stream
+    // syncs when all experts fit on the main card or when the expert ring cannot open. When the ring is open, the
+    // pinned path is skipped at runtime in moe_prompt so it does not stall the layer behind router ids. A pack with STQ
+    // layers needs the same staging for its dequant path's ids even where no MMQ product exists.
+    const bool all_main = tier_ && tier_->all_on_main();
+    const bool prompt_mmq = R > kMaxWindow && (basalt::prefill::mmq::built() || m_.has_stq_layers()) && tier_;
     if (prompt_mmq) {
         const int64_t n_pairs = (int64_t) R * g_.n_used;
         const int64_t bnd_cap = (int64_t) 2 * g_.n_expert + 64;
@@ -342,7 +345,7 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
         f((int64_t) ((mmq_xq_b + 3) / 4));
         if (xq_xn_b > 0) f((int64_t) ((xq_xn_b + 3) / 4));
         if (q8_sc_b > 0) f((int64_t) ((q8_sc_b + 3) / 4));
-        if (prompt_mmq) f((int64_t) ((basalt::prefill::mmq::q8_bytes(R, g_.n_latent) + 3) / 4));
+        if (all_main) f((int64_t) ((basalt::prefill::mmq::q8_bytes(R, g_.n_latent) + 3) / 4));
         if (stq_prompt) f((int64_t) ((((size_t) R * g_.n_latent * 2) + 3) / 4));
         b = Bufs();
         return true;
@@ -373,7 +376,7 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
             b.q8_sc_cap = q8_sc_b;
         }
     }
-    if (ok && prompt_mmq) {
+    if (ok && all_main) {
         void* ql = nullptr;
         if (cudaMalloc(&ql, basalt::prefill::mmq::q8_bytes(R, g_.n_latent)) != cudaSuccess) ok = false;
         else {

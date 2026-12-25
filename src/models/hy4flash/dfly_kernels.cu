@@ -107,16 +107,21 @@ template <KvRow F>
 __global__ void gather_packed_kernel(const uint8_t* __restrict__ cache, const int32_t* __restrict__ cells, uint16_t* __restrict__ out) {
     const int j = blockIdx.x;
     constexpr int stride = kv_row_bytes(F);
-    const uint8_t* src = cache + (size_t) (cells ? cells[j] : j) * stride;
+    static_assert(stride % 16 == 0, "packed sparse row must be 16-byte aligned");
+    __shared__ __align__(16) uint8_t sm[stride];
+    const uint4* src4 = reinterpret_cast<const uint4*>(cache + (size_t) (cells ? cells[j] : j) * stride);
+    uint4* sm4 = reinterpret_cast<uint4*>(sm);
+    if (threadIdx.x < stride / 16) sm4[threadIdx.x] = src4[threadIdx.x];
+    __syncthreads();
     for (int c = threadIdx.x; c < kDflyRowWidth; c += blockDim.x) {
         float f;
         if constexpr (F == KvRow::Fp8) {
-            const float* scale = reinterpret_cast<const float*>(src + kDflyRank);
-            const uint16_t* rope = reinterpret_cast<const uint16_t*>(src + kDflyRank + 16);
-            f = c < kDflyRank ? __half2float(__half(__nv_cvt_fp8_to_halfraw(src[c], __NV_E4M3))) * scale[c >> 7]
+            const float* scale = reinterpret_cast<const float*>(sm + kDflyRank);
+            const uint16_t* rope = reinterpret_cast<const uint16_t*>(sm + kDflyRank + 16);
+            f = c < kDflyRank ? __half2float(__half(__nv_cvt_fp8_to_halfraw(sm[c], __NV_E4M3))) * scale[c >> 7]
                               : __uint_as_float((uint32_t) rope[c - kDflyRank] << 16);
         } else {
-            f = kv_latent_value<F>(src, c);
+            f = kv_latent_value<F>(sm, c);
         }
         out[(size_t) j * kDflyRowWidth + c] = __half_as_ushort(__float2half_rn(f));
     }
