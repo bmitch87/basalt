@@ -270,6 +270,7 @@ public:
     bool can_keep_for_prompt() const { return s_.keep_direct && direct_vram_ssd_ && ext_per_layer_ && homes_.main && !tier_failed_; }
     bool keeping_for_prompt() const { return !kept_direct_.empty(); }
     void grow();
+    void warm_from_counts(const std::vector<int64_t>& counts);
     /// Splits `grow` into async open/enqueue and final stream sync so multi-card callers can overlap cards.
     void grow_start();
     bool grow_finish();
@@ -609,6 +610,10 @@ private:
     int32_t oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes = 0) const;
     /// Byte capacity of a main-card slot (exact multi-class size when base_cap_ is active, else layer max blob_bytes).
     uint64_t slot_cap(int layer, int32_t slot) const;
+    uint8_t* ram_place_ptr(int layer, int32_t place) const;
+    size_t ram_slot_stride() const { return (size_t) cover_ + (size_t) (compact_spare_count_ > 1 ? compact_spare_count_ : 1); }
+    int32_t find_compact_spare(int layer, uint64_t need_bytes) const;
+    uint64_t max_compact_spare_cap(int layer) const;
     /// Computes per-layer base slot counts (weighted by layer_weights when copies-only + weighted, else uniform per_layer).
     std::vector<int64_t> base_counts_for(int64_t per_layer, bool allow_weighted) const;
     /// One capacity class of a v8 mixed-rate layer's base VRAM slots (256B-aligned `cap`, `count` slots).
@@ -754,6 +759,10 @@ private:
     std::vector<uint8_t> ram_compact_;      ///< [layer] 1 when v8 compact packing is active for this layer (homes_.file == 0)
     std::vector<uint64_t> ram_compact_span_;///< [layer] exact byte span of compact-packed RAM experts in this layer
     std::vector<uint64_t> ram_compact_off_; ///< [layer * n_expert + e] byte offset in ram_[layer] when ram_compact_[layer]
+    std::vector<uint64_t> ram_slot_off_;    ///< [layer * ram_slot_stride() + place] byte offset of RAM slot when ram_compact_[layer]
+    std::vector<uint64_t> ram_slot_cap_;    ///< [layer * ram_slot_stride() + place] byte capacity of RAM slot when ram_compact_[layer]
+    std::vector<std::vector<int32_t>> compact_free_;   ///< [layer] free RAM slot indices when ram_compact_[layer]
+    int32_t compact_spare_count_ = 0;                  ///< number of max-size spare RAM slots appended per compact layer
     core::policy::Homes homes_;
     std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order
     int cover_ = 0;                         ///< experts per layer in the RAM tier

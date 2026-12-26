@@ -36,8 +36,30 @@ void ExpertTier::apply(const Pending& p) {
     busy_[(size_t) p.slot] = 0;
     free_events_.push_back(p.event);
     if (p.out >= 0) {   // the home that left has its RAM place, and the one that came gives its own up
-        ram_idx_[(size_t) p.layer * n_expert_ + p.out] = p.place;
-        spare_[(size_t) p.layer] = ram_idx_[in];
+        const size_t out_idx = (size_t) p.layer * n_expert_ + p.out;
+        const int32_t freed = ram_idx_[in];
+        if (!ram_compact_.empty() && ram_compact_[(size_t) p.layer]) {
+            const size_t pbase = (size_t) p.layer * ram_slot_stride();
+            int32_t out_place = p.place;
+            int32_t ret_place = freed;
+            // If the evicted expert fits in the incoming expert's smaller RAM slot, compact it there
+            // (~30 us memcpy) so the larger spare slot stays available for evicting large GPU homes.
+            if (freed >= 0 && ram_slot_cap_[pbase + (size_t) p.place] > ram_slot_cap_[pbase + (size_t) freed] &&
+                blob_bytes_at(p.layer, p.out) <= ram_slot_cap_[pbase + (size_t) freed]) {
+                std::memcpy(ram_place_ptr(p.layer, freed), ram_place_ptr(p.layer, p.place),
+                            (size_t) blob_bytes_at(p.layer, p.out));
+                out_place = freed;
+                ret_place = p.place;
+            }
+            ram_idx_[out_idx] = out_place;
+            ram_compact_off_[out_idx] = ram_slot_off_[pbase + (size_t) out_place];
+            auto& fr = compact_free_[(size_t) p.layer];
+            if (ret_place >= 0) fr.push_back(ret_place);
+            spare_[(size_t) p.layer] = fr.empty() ? -1 : fr.back();
+        } else {
+            ram_idx_[out_idx] = p.place;
+            spare_[(size_t) p.layer] = freed;
+        }
         ram_idx_[in] = -1;
     }
 }
@@ -47,8 +69,16 @@ void ExpertTier::apply(const PeerMove& m) {
     core::PeerExperts* p = peers_[(size_t) m.card].get();   // m.slot is that card's local slot
     p->admit(m.layer, m.out, -1);
     p->admit(m.layer, m.in, m.slot);
+    const int32_t freed = ram_idx_[base + m.in];
     ram_idx_[base + m.out] = m.place;
-    spare_[(size_t) m.layer] = ram_idx_[base + m.in];
+    if (!ram_compact_.empty() && ram_compact_[(size_t) m.layer]) {
+        ram_compact_off_[base + m.out] = ram_slot_off_[(size_t) m.layer * ram_slot_stride() + (size_t) m.place];
+        auto& fr = compact_free_[(size_t) m.layer];
+        if (freed >= 0) fr.push_back(freed);
+        spare_[(size_t) m.layer] = fr.empty() ? -1 : fr.back();
+    } else {
+        spare_[(size_t) m.layer] = freed;
+    }
     ram_idx_[base + m.in] = -1;
     // A rebalanced expert moving from a main-card copy into the peer clears its main copy once resident on the peer.
     const int32_t ms = res_[base + m.in];
@@ -576,12 +606,17 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
     uint64_t best_cap = ~0ull;
     bool best_empty = false;
     const size_t base = (size_t) layer * n_expert_;
+    const bool check_compact_spare = homes_.main > 0 && !ram_compact_.empty() && ram_compact_[(size_t) layer] &&
+                                     spare_[(size_t) layer] >= 0;
+    const uint64_t spare_cap = check_compact_spare ? max_compact_spare_cap(layer) : ~0ull;
+    const int64_t nb = base_slots();
     auto scan = [&](int64_t lo, int64_t n) {
         for (int64_t s = lo; s < lo + n; ++s) {
             if (busy_[(size_t) s]) continue;
             const uint64_t cap = slot_cap(layer, (int32_t) s);
             if (need_bytes > 0 && cap < need_bytes) continue;
             const int32_t o = owner_[(size_t) s];
+            if (check_compact_spare && s < nb && o >= 0 && blob_bytes_at(layer, o) > spare_cap) continue;
             const bool empty = o < 0;
             const uint64_t st = empty ? 0 : stamp_[base + o];
             if (!looks_.empty()) {   // by use: an empty slot first (tightest fit), and an expert this very lookup uses stays
@@ -651,8 +686,21 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
             cudaMemcpyAsync(to + off, from + off, std::min(piece, len - off), kind, stream);
     };
     if (home) {   // the home's bytes first: the stream keeps the order
-        place = spare_[(size_t) layer];
-        spare_[(size_t) layer] = -1;
+        if (!ram_compact_.empty() && ram_compact_[(size_t) layer]) {
+            place = find_compact_spare(layer, home_bytes);
+            if (place < 0) {
+                if (o >= 0) res_[(size_t) layer * n_expert_ + o] = slot;
+                owner_[(size_t) slot] = o;
+                busy_[(size_t) slot] = 0;
+                return -1;
+            }
+            auto& fr = compact_free_[(size_t) layer];
+            fr.erase(std::find(fr.begin(), fr.end(), place));
+            spare_[(size_t) layer] = fr.empty() ? -1 : fr.back();
+        } else {
+            place = spare_[(size_t) layer];
+            spare_[(size_t) layer] = -1;
+        }
     }
     const int ev = free_events_.back();
     free_events_.pop_back();
@@ -660,11 +708,11 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     ++claims_;
     if (later) {
         Queued q{{layer, e, slot, ev, home ? o : -1, place}, dst, src,
-                 home ? ram_[(size_t) layer] + (size_t) place * slot_stride : nullptr, bytes, home_bytes};
+                 home ? ram_place_ptr(layer, place) : nullptr, bytes, home_bytes};
         queue_.push_back(q);
         return slot;
     }
-    if (home) pieces(ram_[(size_t) layer] + (size_t) place * slot_stride, dst, home_bytes, cudaMemcpyDeviceToHost);
+    if (home) pieces(ram_place_ptr(layer, place), dst, home_bytes, cudaMemcpyDeviceToHost);
     pieces(dst, src, bytes, cudaMemcpyHostToDevice);
     cudaEventRecord(events_[(size_t) ev], stream);
     pending_.push_back({layer, e, slot, ev, home ? o : -1, place});
@@ -919,9 +967,9 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                 }
                 uint8_t* dst = fetch_scratch_ + (size_t) bank * (size_t) fetch_scratch_bank_bytes_ + (size_t) scratch_off;
                 cudaMemcpyAsync(dst, lk.host[i], e_bytes, cudaMemcpyHostToDevice, fetch_stream_);
-                // Spill hits stream through scratch without evicting warm slots; count them for the same delayed
-                // promotion path (home or copy slot) as a CPU hit before clearing the host source for this window.
-                if (spilling) promote_pinned(layer, lk, i);
+                // Scratch hits stream without evicting warm copy slots synchronously; still offer them to the
+                // delayed promotion path (which can swap cold home slots on copy_stream_) before clearing lk.host.
+                if (spilling || homes_.main > 0) promote_pinned(layer, lk, i);
                 scratch_off += aligned;
                 lk.dev[i] = dst;
                 lk.host[i] = nullptr;

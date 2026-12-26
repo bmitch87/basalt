@@ -186,24 +186,68 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     ram_compact_.assign((size_t) n_layers_, 0);
     ram_compact_span_.assign((size_t) n_layers_, 0);
     ram_compact_off_.assign((size_t) n_layers_ * n_expert_, 0);
+    // Size the per-layer max-size spare pool dynamically to available RAM headroom above the reserve
+    // (capped at 32 spares/layer, floor 1) so mixed-rate GPU homes stay freely swappable without risking OOM.
+    compact_spare_count_ = 0;
+    if (cover_ > 0 && homes_.main > 0 && homes_.file == 0) {
+        uint64_t base_bytes = 0, one_spare_bytes = 0;
+        for (int l = 0; l < n_layers_; ++l) {
+            if (!(has_per_expert(l) || lead_on_)) continue;
+            for (int e = 0; e < n_expert_; ++e)
+                if (ram_idx_[(size_t) l * n_expert_ + (size_t) e] >= 0) base_bytes += blob_bytes_at(l, e);
+            one_spare_bytes += s_.layers[(size_t) l].blob_bytes;
+        }
+        if (one_spare_bytes > 0) {
+            platform::HostMemory hm;
+            const uint64_t budget =
+                platform::host_available_memory(hm) ? platform::ram_usable(hm, platform::ram_reserve(), true) : 0;
+            const uint64_t extra = budget > base_bytes ? budget - base_bytes : 0;
+            const int32_t fit = (int32_t) (extra / one_spare_bytes);
+            compact_spare_count_ = std::clamp<int32_t>(fit, 1, 32);
+        }
+    }
+    const size_t n_places = ram_slot_stride();
+    ram_slot_off_.assign((size_t) n_layers_ * n_places, 0);
+    ram_slot_cap_.assign((size_t) n_layers_ * n_places, 0);
+    compact_free_.assign((size_t) n_layers_, {});
     if (cover_ > 0) {
         for (int l = 0; l < n_layers_; ++l) {
             // When all RAM-homed experts of a v8 layer stay pinned in RAM with zero file spill, or the RAM tier also holds the
             // lead copies (layers differ in how many they hold, so one slab size would over-allocate), pack them
-            // contiguously at their exact sizes (0 spare needed, saving ~35-45% RAM).
-            // With homes_.main > 0, spare_[l] = -1 keeps GPU homes pinned while ext_ copies remain dynamic LRU.
+            // contiguously at their exact sizes (saving ~20-45% RAM). With homes_.main > 0, append a small best-fit
+            // pool of max-size spare slots per layer so large GPU homes are never locked out of eviction when smaller
+            // RAM experts swap in.
             if ((has_per_expert(l) || lead_on_) && homes_.file == 0) {
-                ram_compact_[(size_t) l] = 1;
-                spare_[(size_t) l] = -1;
                 uint64_t off = 0;
+                const size_t pbase = (size_t) l * n_places;
                 for (int e = 0; e < n_expert_; ++e) {
                     const size_t idx = (size_t) l * n_expert_ + (size_t) e;
-                    if (ram_idx_[idx] >= 0) {
+                    const int32_t p = ram_idx_[idx];
+                    if (p >= 0) {
+                        const uint64_t eb = blob_bytes_at(l, e);
                         ram_compact_off_[idx] = off;
-                        off += blob_bytes_at(l, e);
+                        ram_slot_off_[pbase + (size_t) p] = off;
+                        ram_slot_cap_[pbase + (size_t) p] = eb;
+                        off += eb;
                     }
                 }
-                ram_compact_span_[(size_t) l] = off;
+                ram_compact_[(size_t) l] = 1;
+                if (homes_.main > 0 && compact_spare_count_ > 0) {
+                    const uint64_t spare_cap = s_.layers[(size_t) l].blob_bytes;
+                    compact_free_[(size_t) l].reserve((size_t) compact_spare_count_);
+                    for (int32_t k = 0; k < compact_spare_count_; ++k) {
+                        const int32_t sp = cover_ + k;
+                        ram_slot_off_[pbase + (size_t) sp] = off;
+                        ram_slot_cap_[pbase + (size_t) sp] = spare_cap;
+                        compact_free_[(size_t) l].push_back(sp);
+                        off += spare_cap;
+                    }
+                    spare_[(size_t) l] = compact_free_[(size_t) l].back();
+                    ram_compact_span_[(size_t) l] = off;
+                } else {
+                    spare_[(size_t) l] = -1;
+                    ram_compact_span_[(size_t) l] = off;
+                }
             } else if (homes_.file == 0 && homes_.main == 0 && homes_.peer == 0) {
                 // Pure copies-only with no file spill: no GPU home is ever evicted to RAM and no file refill occurs.
                 spare_[(size_t) l] = -1;
@@ -694,6 +738,39 @@ uint64_t ExpertTier::slot_cap(int layer, int32_t slot) const {
     return s_.layers[(size_t) layer].blob_bytes;
 }
 
+uint8_t* ExpertTier::ram_place_ptr(int layer, int32_t place) const {
+    if (!ram_compact_.empty() && ram_compact_[(size_t) layer])
+        return ram_[(size_t) layer] + (size_t) ram_slot_off_[(size_t) layer * ram_slot_stride() + (size_t) place];
+    return ram_[(size_t) layer] + (size_t) place * s_.layers[(size_t) layer].blob_bytes;
+}
+
+int32_t ExpertTier::find_compact_spare(int layer, uint64_t need_bytes) const {
+    if ((size_t) layer >= compact_free_.size()) return -1;
+    const auto& fr = compact_free_[(size_t) layer];
+    const size_t pbase = (size_t) layer * ram_slot_stride();
+    int32_t best = -1;
+    uint64_t best_cap = ~0ull;
+    for (int32_t p : fr) {
+        const uint64_t c = ram_slot_cap_[pbase + (size_t) p];
+        if (c >= need_bytes && c < best_cap) {
+            best = p;
+            best_cap = c;
+        }
+    }
+    return best;
+}
+
+uint64_t ExpertTier::max_compact_spare_cap(int layer) const {
+    if ((size_t) layer >= compact_free_.size()) return 0;
+    const size_t pbase = (size_t) layer * ram_slot_stride();
+    uint64_t mx = 0;
+    for (int32_t p : compact_free_[(size_t) layer]) {
+        const uint64_t c = ram_slot_cap_[pbase + (size_t) p];
+        if (c > mx) mx = c;
+    }
+    return mx;
+}
+
 std::vector<int64_t> ExpertTier::base_counts_for(int64_t per_layer, bool allow_weighted) const {
     const bool weighted = allow_weighted && !s_.layer_weights.empty() && (int) s_.layer_weights.size() == n_layers_;
     const int64_t cap = base_layer_cap_ > 0 ? std::clamp<int64_t>(base_layer_cap_, per_layer, n_expert_) : n_expert_;
@@ -941,16 +1018,25 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     const size_t base = (size_t) layer * n_expert_;
     if (s_.admit_margin > 0 && !looks_.empty() && (int) looks_[base + e] < (int) best_looks + s_.admit_margin)
         return false;
-    const int32_t place = spare_[(size_t) layer];
-    spare_[(size_t) layer] = -1;
     const uint64_t slot_stride = s_.layers[(size_t) layer].blob_bytes;
     const int32_t out_e = peer_owner_[(size_t) slot];
     const uint64_t in_bytes = blob_bytes_at(layer, e);
     const uint64_t out_bytes = out_e >= 0 ? blob_bytes_at(layer, out_e) : slot_stride;
+    int32_t place = -1;
+    if (!ram_compact_.empty() && ram_compact_[(size_t) layer]) {
+        place = find_compact_spare(layer, out_bytes);
+        if (place < 0) return false;
+        auto& fr = compact_free_[(size_t) layer];
+        fr.erase(std::find(fr.begin(), fr.end(), place));
+        spare_[(size_t) layer] = fr.empty() ? -1 : fr.back();
+    } else {
+        place = spare_[(size_t) layer];
+        spare_[(size_t) layer] = -1;
+    }
     // `slot` is global (peer_owner_'s); the card is told its own number for it
     const int rank = (int) (slot - (int64_t) layer * homes_.peer);
     const int32_t local = peer_local_of(layer, rank);
-    peer_moves_.push_back({layer, e, out_e, local, place, ram_[(size_t) layer] + (size_t) place * slot_stride, src,
+    peer_moves_.push_back({layer, e, out_e, local, place, ram_place_ptr(layer, place), src,
                            in_bytes, out_bytes});
     peer_moves_.back().card = peer_card_of(layer, rank);
     peer_owner_[(size_t) slot] = e;
@@ -996,5 +1082,94 @@ void ExpertTier::rebalance_peer(int layer, const int32_t* ids, int k) {
     ema_main_[(size_t) layer] = std::max(0.0f, ema_main_[(size_t) layer] - 1.0f);
     ema_peer_[(size_t) layer] += 1.0f;
     ++promoted_;
+}
+
+void ExpertTier::warm_from_counts(const std::vector<int64_t>& counts) {
+    if (s_.diag_tier_frozen || homes_.main <= 0 || cover_ <= 0 || ram_compact_.empty()) return;
+    if (counts.size() < (size_t) n_layers_ * (size_t) n_expert_) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    finish_bulk();
+    struct Swap {
+        int layer, e_in, e_out;
+        int32_t slot, place, freed;
+        uint64_t out_bytes;
+    };
+    const size_t n_places = ram_slot_stride();
+    size_t total_swaps = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        std::vector<Swap> swaps;
+        for (int l = 0; l < n_layers_; ++l) {
+            if (!ram_compact_[(size_t) l] || !cuda_pinned(l) || compact_free_[(size_t) l].empty()) continue;
+            if (pass == 0) land(l);
+            const size_t base = (size_t) l * (size_t) n_expert_;
+            std::vector<int> ram_hot;
+            ram_hot.reserve((size_t) cover_);
+            for (int e = 0; e < n_expert_; ++e)
+                if (res_[base + (size_t) e] < 0 && pinned(l, e) && counts[base + (size_t) e] > 0) ram_hot.push_back(e);
+            if (ram_hot.empty()) continue;
+            std::sort(ram_hot.begin(), ram_hot.end(), [&](int a, int b) { return counts[base + (size_t) a] > counts[base + (size_t) b]; });
+            const int64_t lo = base_lo_[(size_t) l], n = live_n(l);
+            std::vector<int32_t> gpu_cold;
+            gpu_cold.reserve((size_t) n);
+            for (int64_t s = lo; s < lo + n; ++s)
+                if (!busy_[(size_t) s] && owner_[(size_t) s] >= 0) gpu_cold.push_back((int32_t) s);
+            std::sort(gpu_cold.begin(), gpu_cold.end(), [&](int32_t a, int32_t b) {
+                return counts[base + (size_t) owner_[(size_t) a]] < counts[base + (size_t) owner_[(size_t) b]];
+            });
+            std::vector<uint8_t> used_slot(gpu_cold.size(), 0);
+            for (int e_in : ram_hot) {
+                if (compact_free_[(size_t) l].empty()) break;
+                const int64_t c_in = counts[base + (size_t) e_in];
+                const uint64_t in_bytes = blob_bytes_at(l, e_in);
+                for (size_t gi = 0; gi < gpu_cold.size(); ++gi) {
+                    if (used_slot[gi]) continue;
+                    const int32_t s = gpu_cold[gi];
+                    const int e_out = owner_[(size_t) s];
+                    if (counts[base + (size_t) e_out] >= c_in) break;
+                    if (slot_cap(l, s) < in_bytes) continue;
+                    const uint64_t out_bytes = blob_bytes_at(l, e_out);
+                    const int32_t place = find_compact_spare(l, out_bytes);
+                    if (place < 0) continue;
+                    auto& fr = compact_free_[(size_t) l];
+                    fr.erase(std::find(fr.begin(), fr.end(), place));
+                    spare_[(size_t) l] = fr.empty() ? -1 : fr.back();
+                    used_slot[gi] = 1;
+                    uint8_t* dst = const_cast<uint8_t*>(slot_ptr(s));
+                    cudaMemcpyAsync(ram_place_ptr(l, place), dst, (size_t) out_bytes, cudaMemcpyDeviceToHost, copy_stream_);
+                    cudaMemcpyAsync(dst, ram_ptr(l, e_in), (size_t) in_bytes, cudaMemcpyHostToDevice, copy_stream_);
+                    swaps.push_back({l, e_in, e_out, s, place, ram_idx_[base + (size_t) e_in], out_bytes});
+                    break;
+                }
+            }
+        }
+        if (swaps.empty()) break;
+        cudaStreamSynchronize(copy_stream_);
+        for (const Swap& sw : swaps) {
+            const size_t base = (size_t) sw.layer * (size_t) n_expert_;
+            const size_t pbase = (size_t) sw.layer * n_places;
+            res_[base + (size_t) sw.e_out] = -1;
+            res_[base + (size_t) sw.e_in] = sw.slot;
+            owner_[(size_t) sw.slot] = sw.e_in;
+            int32_t out_place = sw.place;
+            int32_t ret_place = sw.freed;
+            if (sw.freed >= 0 && ram_slot_cap_[pbase + (size_t) sw.place] > ram_slot_cap_[pbase + (size_t) sw.freed] &&
+                sw.out_bytes <= ram_slot_cap_[pbase + (size_t) sw.freed]) {
+                std::memcpy(ram_place_ptr(sw.layer, sw.freed), ram_place_ptr(sw.layer, sw.place), (size_t) sw.out_bytes);
+                out_place = sw.freed;
+                ret_place = sw.place;
+            }
+            ram_idx_[base + (size_t) sw.e_out] = out_place;
+            ram_compact_off_[base + (size_t) sw.e_out] = ram_slot_off_[pbase + (size_t) out_place];
+            ram_idx_[base + (size_t) sw.e_in] = -1;
+            auto& fr = compact_free_[(size_t) sw.layer];
+            if (ret_place >= 0) fr.push_back(ret_place);
+            spare_[(size_t) sw.layer] = fr.empty() ? -1 : fr.back();
+        }
+        total_swaps += swaps.size();
+    }
+    if (total_swaps == 0) return;
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    basalt::log::info(s_.area.c_str(), "VRAM prompt warm-seed: %zu GPU home swaps across %d layers in %.0f ms",
+                      total_swaps, n_layers_, ms);
 }
 }  // namespace basalt::core
