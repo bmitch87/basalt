@@ -468,10 +468,72 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
                 if (staged) cudaEventRecord(staged->done, st);
                 continue;
             }
-            // large: FP16 dequant in the double-buffered ring on the dequant stream, the clamped-SwiGLU GEMMs on st
+            // large: STQ PAIR1 0.375h SWAR INT8 Hadamard-basis path (1 B/weight, zero Hadamard dequant, INT8 Tensor Cores),
+            // falling back to FP16 dequant + FP16 cuBLAS when disabled or unsupported.
+            static const int swar_i8_min_rows = []() {
+                const char* e = std::getenv("BASALT_STQ_INT8_PREFILL");
+                if (e && e[0] == '0' && e[1] == '\0') return INT_MAX;
+                if (e && e[0] >= '1' && e[0] <= '9') return std::atoi(e);
+                return 192;
+            }();
+            const bool use_swar_i8 = ne >= swar_i8_min_rows &&
+                                     kernels::exl3_pair_swar_i8_supported(ae.Lb.gu_type, ae.Lb.d_type, L, F);
             const int d = (int) (stq_dq_seq_++ & (kStqDqSlots - 1));
             if (staged) cudaStreamWaitEvent(stq_dq_stream_, staged->copied, 0);
             cudaStreamWaitEvent(stq_dq_stream_, stq_dq_free_[d], 0);
+            if (use_swar_i8) {
+                int8_t* const w_g_i8 = (int8_t*) stq_dq_gu_[d];
+                int8_t* const w_u_i8 = w_g_i8 + (size_t) F * (size_t) L;
+                int8_t* const w_d_i8 = (int8_t*) stq_dq_dn_[d];
+                void* const vec_d = w_d_i8 + (size_t) L * (size_t) F;
+                kernels::exl3_dequant_gu_swar_i8(ae.Lb, blob_dev, w_g_i8, w_u_i8, stq_dq_stream_);
+                kernels::exl3_dequant_down_swar_i8(ae.Lb, blob_dev, w_d_i8, vec_d, stq_dq_stream_);
+                cudaEventRecord(stq_dq_done_[d], stq_dq_stream_);
+                if (staged) cudaEventRecord(staged->done, stq_dq_stream_);
+                cudaStreamWaitEvent(st, stq_dq_done_[d], 0);
+                const int32_t one_i = 1, zero_i = 0;
+                const float sw_gu = kernels::exl3_pair_swar_i8_scale(ae.Lb.gu_type);
+                const float sw_dn = kernels::exl3_pair_swar_i8_scale(ae.Lb.d_type);
+                int8_t* const x_g_i8 = (int8_t*) xq1_;
+                int8_t* const x_u_i8 = x_g_i8 + (size_t) kStqChunkRows * (size_t) L;
+                int8_t* const h_i8 = (int8_t*) xq2_;
+                float* const sc_g = (float*) (h_i8 + (size_t) kStqChunkRows * (size_t) F);
+                float* const sc_u = sc_g + kStqChunkRows;
+                float* const sc_h = sc_u + kStqChunkRows;
+                int32_t* const gate_i32 = (int32_t*) stq_gu_;
+                int32_t* const up_i32 = gate_i32 + (size_t) kStqChunkRows * (size_t) F;
+                for (int64_t r0 = 0; r0 < ne; r0 += kStqChunkRows) {
+                    const int nc = (int) std::min<int64_t>(kStqChunkRows, ne - r0);
+                    const int32_t* chunk_tok = BT.tok + local_off + r0;
+                    if (solo_large) {
+                        cudaMemcpyAsync(BT.tok, tok_h + epos + r0, (size_t) nc * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, st);
+                        chunk_tok = BT.tok;
+                    }
+                    kernels::exl3_swar_i8_prep_gu(xlat_, chunk_tok, vec_d, L, F, nc, x_g_i8, x_u_i8, sc_g, sc_u, st);
+                    if (cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, F, nc, L, &one_i, w_g_i8, CUDA_R_8I, L, x_g_i8,
+                                     CUDA_R_8I, L, &zero_i, gate_i32, CUDA_R_32I, F, CUBLAS_COMPUTE_32I,
+                                     CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS ||
+                        cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, F, nc, L, &one_i, w_u_i8, CUDA_R_8I, L, x_u_i8,
+                                     CUDA_R_8I, L, &zero_i, up_i32, CUDA_R_32I, F, CUBLAS_COMPUTE_32I,
+                                     CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                        err = "the INT8 gate/up GEMM failed in the STQ prompt";
+                        return false;
+                    }
+                    kernels::exl3_swar_i8_mid_swiglu(gate_i32, up_i32, sc_g, sc_u, vec_d, L, F, nc, sw_gu, limit, h_i8,
+                                                     sc_h, st);
+                    int32_t* const dn_i32 = (int32_t*) (pair_rows_ + (size_t) (epos + r0) * (size_t) L);
+                    if (cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, L, nc, F, &one_i, w_d_i8, CUDA_R_8I, F, h_i8,
+                                     CUDA_R_8I, F, &zero_i, dn_i32, CUDA_R_32I, L, CUBLAS_COMPUTE_32I,
+                                     CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                        err = "the INT8 down GEMM failed in the STQ prompt";
+                        return false;
+                    }
+                    kernels::exl3_swar_i8_out(dn_i32, sc_h, vec_d, L, F, nc, sw_dn, st);
+                }
+                cudaEventRecord(stq_dq_free_[d], st);
+                continue;
+            }
             kernels::exl3_dequant_gu_f16(ae.Lb, blob_dev, stq_dq_gu_[d], stq_dq_stream_);
             kernels::exl3_dequant_down_f16(ae.Lb, blob_dev, stq_dq_dn_[d], stq_dq_stream_);
             cudaEventRecord(stq_dq_done_[d], stq_dq_stream_);

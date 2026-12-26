@@ -27,6 +27,7 @@
 #include "exl3_mul1_band_pair.cuh"
 #include "exl3_dequant.cuh"
 #include "exl3_launch.cuh"
+#include "exl3_swar_i8.cuh"
 
 namespace basalt::kernels {
 
@@ -338,6 +339,72 @@ void exl3_dequant_down_f16_multi(const NativeExpertLayout& L, const void* const*
         M.n_in = nf; M.n_out = ne; M.row_mul = 1; M.row_add = 0;
     }
     dequant_matrices(L.d_type, a, n, (cudaStream_t) stream);
+}
+
+bool exl3_pair_swar_i8_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) {
+    return cpu::stq_pair_supported(gu_type) && cpu::stq_pair_supported(d_type) &&
+           n_embd > 0 && n_ff > 0 && (n_embd % kHad) == 0 && (n_ff % kHad) == 0 &&
+           n_embd <= 4096 && n_ff <= 4096;
+}
+
+float exl3_pair_swar_i8_scale(int type) {
+    return 1.0f / f16_bits_to_f32_host(pair_inv_sw_h(cpu::stq_pair_n(type)));
+}
+
+void exl3_dequant_gu_swar_i8(const NativeExpertLayout& L, const void* blob, int8_t* dst_gate, int8_t* dst_up,
+                             void* stream) {
+    const auto* b = (const uint8_t*) blob;
+    const auto* w0 = (const uint32_t*) b;
+    const auto* w1 = (const uint32_t*) (b + L.up_off);
+    const int n = cpu::stq_pair_n(L.gu_type);
+    const auto s = (cudaStream_t) stream;
+    if (cpu::stq_pair_is_w18(L.gu_type))
+        launch_swar_i8_pair<18>(n, w0, dst_gate, w1, dst_up, (int) L.n_embd, (int) L.n_ff, 2, s);
+    else
+        launch_swar_i8_pair<16>(n, w0, dst_gate, w1, dst_up, (int) L.n_embd, (int) L.n_ff, 2, s);
+    check("exl3_dequant_gu_swar_i8");
+}
+
+void exl3_dequant_down_swar_i8(const NativeExpertLayout& L, const void* blob, int8_t* dst_down, void* dst_vec,
+                               void* stream) {
+    const auto* b = (const uint8_t*) blob;
+    const auto* wd = (const uint32_t*) (b + L.down_off);
+    const int n = cpu::stq_pair_n(L.d_type);
+    const auto s = (cudaStream_t) stream;
+    if (cpu::stq_pair_is_w18(L.d_type))
+        launch_swar_i8_pair<18>(n, wd, dst_down, nullptr, nullptr, (int) L.n_ff, (int) L.n_embd, 1, s);
+    else
+        launch_swar_i8_pair<16>(n, wd, dst_down, nullptr, nullptr, (int) L.n_ff, (int) L.n_embd, 1, s);
+    if (dst_vec) {
+        const size_t vb = cpu::exl3_vec_bytes(L.n_embd, L.n_ff);
+        cudaMemcpyAsync(dst_vec, b + L.bytes - vb, vb, cudaMemcpyDeviceToDevice, s);
+    }
+    check("exl3_dequant_down_swar_i8");
+}
+
+void exl3_swar_i8_prep_gu(const float* xlat, const int32_t* tok, const void* vec, int64_t n_embd, int64_t n_ff,
+                          int nc, int8_t* xg_i8, int8_t* xu_i8, float* sc_g, float* sc_u, void* stream) {
+    if (nc <= 0) return;
+    exl3_swar_i8_prep_gu_kernel<<<dim3((unsigned) nc, 2), kHad, 0, (cudaStream_t) stream>>>(
+        xlat, tok, (const __half*) vec, (int) n_embd, (int) n_ff, nc, xg_i8, xu_i8, sc_g, sc_u);
+    check("exl3_swar_i8_prep_gu");
+}
+
+void exl3_swar_i8_mid_swiglu(const int32_t* gate_i32, const int32_t* up_i32, const float* sc_g, const float* sc_u,
+                             const void* vec, int64_t n_embd, int64_t n_ff, int nc, float sw_gu, float limit,
+                             int8_t* h_i8, float* sc_h, void* stream) {
+    if (nc <= 0) return;
+    exl3_swar_i8_mid_swiglu_kernel<<<(unsigned) nc, kHad, 0, (cudaStream_t) stream>>>(
+        gate_i32, up_i32, sc_g, sc_u, (const __half*) vec, (int) n_embd, (int) n_ff, nc, sw_gu, limit, h_i8, sc_h);
+    check("exl3_swar_i8_mid_swiglu");
+}
+
+void exl3_swar_i8_out(int32_t* dn_i32_inplace, const float* sc_h, const void* vec, int64_t n_embd, int64_t n_ff,
+                      int nc, float sw_dn, void* stream) {
+    if (nc <= 0) return;
+    exl3_swar_i8_out_kernel<<<dim3((unsigned) (n_embd / kHad), (unsigned) nc), kHad, 0, (cudaStream_t) stream>>>(
+        dn_i32_inplace, sc_h, (const __half*) vec, (int) n_embd, (int) n_ff, nc, sw_dn);
+    check("exl3_swar_i8_out");
 }
 
 }  // namespace basalt::kernels

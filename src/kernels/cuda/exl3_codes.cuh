@@ -22,15 +22,21 @@ constexpr int kHad = cpu::kExl3Had;
 // HMMA never hits FP16 subnormal inputs (e == 0 happens on ~25% of halves before scaling).
 // All 25 PAIR1 rates have rot in {3, 19}; pre-swapping mask1's 16-bit halves for rot == 19 collapses all rates to
 // an immediate rot = 3 because __hadd2(lo, hi) is commutative in the two halves.
-__device__ __forceinline__ uint32_t pair_bits_rot3(uint32_t cw, uint32_t mult, uint32_t mask0, uint32_t mask1_rot3) {
+__device__ __forceinline__ uint32_t pair_bits_unscaled_rot3(uint32_t cw, uint32_t mult, uint32_t mask0,
+                                                            uint32_t mask1_rot3) {
     const uint32_t product = cw * mult;
     const uint32_t h0 = product & mask0;
     const uint32_t h1 = __funnelshift_l(product, product, 3) & mask1_rot3;
     const uint32_t lo = __byte_perm(h0, h1, 0x5410);
     const uint32_t hi = __byte_perm(h0, h1, 0x7632);
     const __half2 sum = __hadd2(*(const __half2*) &lo, *(const __half2*) &hi);
+    return *(const uint32_t*) &sum;
+}
+
+__device__ __forceinline__ uint32_t pair_bits_rot3(uint32_t cw, uint32_t mult, uint32_t mask0, uint32_t mask1_rot3) {
+    const uint32_t u = pair_bits_unscaled_rot3(cw, mult, mask0, mask1_rot3);
     const __half2 scale = __halves2half2(__ushort_as_half(0x6c00u), __ushort_as_half(0x6c00u));
-    const __half2 w = __hmul2(sum, scale);
+    const __half2 w = __hmul2(*(const __half2*) &u, scale);
     return *(const uint32_t*) &w;
 }
 

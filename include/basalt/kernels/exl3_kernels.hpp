@@ -91,4 +91,19 @@ void exl3_dequant_gu_f16_multi(const NativeExpertLayout& L, const void* const* b
 void exl3_dequant_down_f16_multi(const NativeExpertLayout& L, const void* const* blobs, uint16_t* const* dst, int n,
                                  void* stream);
 
+/// STQ PAIR1 0.375h SWAR direct-to-INT8 Hadamard-basis prefill path (zero clamp, 1 B/weight, INT8 Tensor Cores).
+bool exl3_pair_swar_i8_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff);
+float exl3_pair_swar_i8_scale(int type);
+void exl3_dequant_gu_swar_i8(const NativeExpertLayout& L, const void* blob, int8_t* dst_gate, int8_t* dst_up,
+                             void* stream);
+void exl3_dequant_down_swar_i8(const NativeExpertLayout& L, const void* blob, int8_t* dst_down, void* dst_vec,
+                               void* stream);
+void exl3_swar_i8_prep_gu(const float* xlat, const int32_t* tok, const void* vec, int64_t n_embd, int64_t n_ff,
+                          int nc, int8_t* xg_i8, int8_t* xu_i8, float* sc_g, float* sc_u, void* stream);
+void exl3_swar_i8_mid_swiglu(const int32_t* gate_i32, const int32_t* up_i32, const float* sc_g, const float* sc_u,
+                             const void* vec, int64_t n_embd, int64_t n_ff, int nc, float sw_gu, float limit,
+                             int8_t* h_i8, float* sc_h, void* stream);
+void exl3_swar_i8_out(int32_t* dn_i32_inplace, const float* sc_h, const void* vec, int64_t n_embd, int64_t n_ff,
+                      int nc, float sw_dn, void* stream);
+
 }  // namespace basalt::kernels
