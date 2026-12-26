@@ -144,6 +144,12 @@ void rows_nt_512(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, fl
         for (int t = 0; t < NT; ++t) facc[t] = _mm512_setzero_ps();
         for (int b = 0; b < kt_n / 8; ++b) {
             const uint8_t* bp = wb + (size_t) 8 * b * tile;
+            if (b + 1 < kt_n / 8) {
+                const uint8_t* np = bp + (size_t) 8 * tile;
+                const size_t nbytes = (size_t) 8 * tile;
+                for (size_t off = 0; off < nbytes; off += 64)
+                    _mm_prefetch((const char*) (np + off), _MM_HINT_T0);
+            }
             const int16_t* qp_b[NT];
             for (int t = 0; t < NT; ++t) qp_b[t] = a[t]->qp[8 * b];
             __m256i blk[NT][8];
@@ -184,6 +190,12 @@ void rows_nt1_512(int k2, const uint8_t* w, int n_in, const Exl3Act* a, float* o
         for (int b = 0; b < kt_n / 8; ++b) {
             if (a->d[b] == 0.0f) continue;
             const uint8_t* bp = wb + (size_t) 8 * b * tile;
+            if (b + 1 < kt_n / 8) {
+                const uint8_t* np = bp + (size_t) 8 * tile;
+                const size_t nbytes = (size_t) 8 * tile;
+                for (size_t off = 0; off < nbytes; off += 64)
+                    _mm_prefetch((const char*) (np + off), _MM_HINT_T0);
+            }
             __m512i q[8];
             for (int i = 0; i < 8; ++i) q[i] = _mm512_load_si512((const __m512i*) a->qp[8 * b + i]);
             __m256i blk[8];

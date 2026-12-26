@@ -1087,6 +1087,17 @@ void ExpertTier::rebalance_peer(int layer, const int32_t* ids, int k) {
 void ExpertTier::warm_from_counts(const std::vector<int64_t>& counts) {
     if (s_.diag_tier_frozen || homes_.main <= 0 || cover_ <= 0 || ram_compact_.empty()) return;
     if (counts.size() < (size_t) n_layers_ * (size_t) n_expert_) return;
+    // Skip warm-seeding on short follow-up prompts so we don't evict an already-warm decode cache.
+    int64_t max_layer_sel = 0;
+    for (int l = 0; l < n_layers_; ++l) {
+        if (!ram_compact_[(size_t) l]) continue;
+        int64_t sum = 0;
+        const size_t base = (size_t) l * (size_t) n_expert_;
+        for (int e = 0; e < n_expert_; ++e) sum += counts[base + (size_t) e];
+        if (sum > max_layer_sel) max_layer_sel = sum;
+        break;
+    }
+    if (max_layer_sel < 65536) return;   // < ~4K fresh tokens (at 16 experts/token)
     const auto t0 = std::chrono::steady_clock::now();
     finish_bulk();
     struct Swap {

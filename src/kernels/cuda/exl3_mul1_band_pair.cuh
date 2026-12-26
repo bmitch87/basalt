@@ -18,13 +18,13 @@
 namespace basalt::kernels {
 namespace {
 
-// Compile-time mul1 bit-window extractor for K2 in {6, 7, 8} using integer ALU ext16 (LOP3/SHR) to keep PRMT free
-// for tile_frag<K2, 0>.  Specializes K2 == 8 (W = 32, 4 bits/step) to NW = 2 SMEM loads per tile.
+// Compile-time mul1 bit-window extractor for K2 in {4, 5, 6, 7, 8} using integer ALU ext16 (LOP3/SHR) to keep PRMT free
+// for tile_frag<K2, 0>.  Specializes K2 == 4 (W = 16, 2 bits/step) and K2 == 8 (W = 32, 4 bits/step) to NW = 2 SMEM loads per tile.
 template<int K2>
 struct FastMul1LaneWin {
     static constexpr int W = 4 * K2;
-    static constexpr int NW = (K2 == 8) ? 2 : 4;
-    int idx_k8[K2 == 8 ? 2 : 1];
+    static constexpr int NW = (K2 == 4 || K2 == 8) ? 2 : 4;
+    int idx_k8[(K2 == 4 || K2 == 8) ? 2 : 1];
     uint32_t p_idx;
     uint32_t p_sh;
 
@@ -34,6 +34,12 @@ struct FastMul1LaneWin {
             idx_k8[1] = (lane == 0) ? 31 : (lane - 1);
             p_idx = 0;
             p_sh = 0;
+        } else if constexpr (K2 == 4) {
+            const int hi = lane >> 1;
+            idx_k8[0] = hi;
+            idx_k8[1] = (hi == 0) ? (W - 1) : (hi - 1);
+            p_idx = 0;
+            p_sh = (uint32_t) ((lane & 1) ? 0 : 16);
         } else {
             const int e0 = step_end(K2, 8 * lane - 1);
             uint32_t pi = 0, ps = 0;
@@ -53,7 +59,7 @@ struct FastMul1LaneWin {
     }
 
     __device__ __forceinline__ int idx(int j) const {
-        if constexpr (K2 == 8) return idx_k8[j];
+        if constexpr (K2 == 4 || K2 == 8) return idx_k8[j];
         else return (int) ((p_idx >> (8 * j)) & 0xffu);
     }
 
@@ -80,6 +86,11 @@ struct FastMul1LaneWin {
             st[5] = ext16(v1, 8);
             st[6] = ext16(v1, 4);
             st[7] = v1 & 0xffffu;
+        } else if constexpr (K2 == 4) {
+            const uint32_t v = __funnelshift_r(w[0], w[1], p_sh);
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                st[i] = ext16(v, 16 - step_end(4, i));
         } else {
 #pragma unroll
             for (int g = 0; g < 2; ++g) {
