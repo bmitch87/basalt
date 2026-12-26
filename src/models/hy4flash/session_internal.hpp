@@ -575,7 +575,7 @@ private:
         const void **w_gu = nullptr, **w_dn = nullptr;
         cudaEvent_t copied = nullptr, done = nullptr;
     } stage_[2];
-    Stage stq_stage_[2];   // the prompt STQ path's blob staging: its own slots (copy_ and the ring's are not shared)
+    Stage stq_stage_[kStqStageSlots];   // the prompt STQ path's blob staging: its own slots (copy_ and the ring's are not shared)
     cudaStream_t copy_ = nullptr, ids_st_ = nullptr;
     cudaEvent_t ids_ev_ = nullptr, ids_done_ = nullptr, h_done_[2] = {nullptr, nullptr};
     size_t stride_ = 0;
@@ -616,16 +616,17 @@ private:
     float* ex_rows_ = nullptr;
     // the STQ / EXL3 prompt path (the card's scratch's, adopt): the FP16 dequant ring, the fused path, the gate/up
     // intermediate, and the stream and events that overlap them
-    uint16_t *stq_dq_gu_[2] = {nullptr, nullptr}, *stq_dq_dn_[2] = {nullptr, nullptr};
+    uint16_t *stq_dq_gu_[kStqDqSlots] = {}, *stq_dq_dn_[kStqDqSlots] = {};
     void *stq_gu_ = nullptr, *stq_fused_scr_ = nullptr;
-    uint8_t* stq_stage_host_[2] = {nullptr, nullptr};   // the card's scratch's pinned pack-read twins
+    uint8_t* stq_stage_host_[kStqStageSlots] = {};   // the card's scratch's pinned pack-read twins
     StqFusedPlan *stq_fused_plan_ = nullptr, *h_stq_fused_plan_ = nullptr;
     cudaStream_t stq_dq_stream_ = nullptr;
-    cudaEvent_t stq_dq_done_[2] = {nullptr, nullptr}, stq_dq_free_[2] = {nullptr, nullptr};
+    cudaEvent_t stq_dq_done_[kStqDqSlots] = {}, stq_dq_free_[kStqDqSlots] = {};
     uint16_t* stq_x_f16_ = nullptr;   // the chunk's latent rows in FP16 (the prompt's buffers, adopt)
     int32_t* stq_tok_h_[2] = {nullptr, nullptr};   // the prompt's pinned staging of the launches' token rows (adopt)
     uint32_t* stq_v8_h_[2] = {nullptr, nullptr};   // the prompt's pinned staging of the v8 plans (adopt)
     int64_t stq_v8_max_rows_ = 0;   // the largest Phase-1 batch rows whose scratch fits gu (adopt)
+    std::vector<int64_t> stq_prompt_counts_;   // [tier_n_c_ * n_expert] prompt routing counts for warm-seeding GPU homes
     float *h_x_ = nullptr, *d_x_ = nullptr, *h_rows_ = nullptr, *d_rows_ = nullptr, *h_e_ = nullptr, *h_evalid_ = nullptr;
     float *d_e_ = nullptr, *d_evalid_ = nullptr;
     uint8_t *eraw_ = nullptr, *h_eraw_ = nullptr, *d_eraw_ = nullptr;
@@ -704,7 +705,7 @@ private:
         std::shared_ptr<Scratch> sc;
         std::shared_ptr<core::ExpertTier> tier;
         Stage stage[2];
-        Stage stq_stage[2];   // the prompt STQ path's blob staging slots
+        Stage stq_stage[kStqStageSlots];   // the prompt STQ path's blob staging slots
         uint32_t* ra_mark = nullptr;
         int32_t* rope_dev = nullptr;   // [vision] the 3-D rotary table, per card
         float *fin = nullptr, *logits = nullptr, *lp = nullptr;   // the head card's window products

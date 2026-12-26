@@ -41,7 +41,7 @@ constexpr int kTypeQ8_0 = 8;
 constexpr int kTypeBF16 = 30;   // ggml's BF16
 constexpr std::string_view kRouterSuffix = "ffn_gate_inp.weight";
 // CPU uses of a missed expert that earn it a slot on the card
-constexpr int kAdmitUses = 0;
+constexpr int kAdmitUses = 2;
 // copies a decode window may claim per row (a window's rows route to mostly different experts)
 constexpr int kClaimsPerRow = 128;
 // tokens after which the lookup counts that choose the main card's victims halve: the experts that recur over hundreds of
@@ -49,7 +49,7 @@ constexpr int kClaimsPerRow = 128;
 // the counts, session.cpp)
 constexpr int kVictimHalfLife = 256;
 // how many more lookups an admitted miss needs over its victim before promoting (core::ExpertTierSpec::admit_margin)
-constexpr int kAdmitMargin = 0;
+constexpr int kAdmitMargin = 2;
 // The main card's copies by layer (core::ExpertTierSpec::layer_weights) for the 41 layers of 512 experts: the early layers
 // route more widely and miss far more often than layers 15, 27 and 31-33. Derived from plain decode routing traces of prose
 // and code prompts: per layer, the misses an LRU of each size leaves, priced at what that layer's CPU share costs against the
@@ -227,8 +227,9 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
     s.share_max_tokens = kMaxChunk;
     s.share_stride = expert_stride();
     s.lend_segment = kExpertLendSegment;
-    if (has_stq_layers()) {   // the STQ decode's non-evicting fetch slots for cold RAM misses, and the peer card's
-        s.fetch_scratch = 24;                 // reserved prefill buffers beside its decode tier (the tier caps them at 10% of its free VRAM)
+    if (has_stq_layers()) {   // the STQ decode's non-evicting fetch slots for cold RAM misses (CPU STQ is ~28 GB/s vs PCIe 5.0!),
+        // and the peer card's reserved prefill buffers beside its decode tier.
+        s.fetch_scratch = 24;
         // StqPeerPrefill's exact footprint on the peer at its largest chunk (2048 rows, 1536x1536): 99,237,440 B
         // beside the chunk's token rows and activations (6208 B per prompt row) -- 288.6 MiB at the 32768-row cap,
         // plus the 64 MiB its open() keeps back for streams and driver overhead: 384 MiB covers the worst chunk.

@@ -269,6 +269,10 @@ void Session::release_prompt_card() {
         std::string e;
         if (lent_ && !tier_->reclaim(e, /*restore=*/true)) basalt::log::warn("basalt hy4flash", "the expert tier stays small: %s", e.c_str());
         tier_->grow();   // the slots beside the base arena, if a short prompt took them
+        if (!stq_prompt_counts_.empty()) {
+            tier_->warm_from_counts(stq_prompt_counts_);
+            stq_prompt_counts_.clear();
+        }
     }
     lent_ = false;
 }

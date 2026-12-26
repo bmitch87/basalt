@@ -360,7 +360,7 @@ void Session::store_card(CardState& a) {
     a.mmq = mmq_; a.lossy = lossy_; a.lent = lent_; a.tier_lo = tier_lo_c_; a.tier_n = tier_n_c_;
     std::swap(a.sc, sc_); std::swap(a.tier, tier_); std::swap(a.away, away_); std::swap(a.big, big_);
     for (int i = 0; i < 2; ++i) std::swap(a.stage[i], stage_[i]);
-    for (int i = 0; i < 2; ++i) std::swap(a.stq_stage[i], stq_stage_[i]);
+    for (int i = 0; i < kStqStageSlots; ++i) std::swap(a.stq_stage[i], stq_stage_[i]);
     for (int i = 0; i < 2; ++i) {
         std::swap(a.ring_pos[i], ring_pos_[i]);
         std::swap(a.ring_copied[i], ring_copied_[i]);
@@ -383,7 +383,7 @@ void Session::load_card(CardState& b) {
     mmq_ = b.mmq; lossy_ = b.lossy; lent_ = b.lent; tier_lo_c_ = b.tier_lo; tier_n_c_ = b.tier_n;
     std::swap(b.sc, sc_); std::swap(b.tier, tier_); std::swap(b.away, away_); std::swap(b.big, big_);
     for (int i = 0; i < 2; ++i) std::swap(b.stage[i], stage_[i]);
-    for (int i = 0; i < 2; ++i) std::swap(b.stq_stage[i], stq_stage_[i]);
+    for (int i = 0; i < kStqStageSlots; ++i) std::swap(b.stq_stage[i], stq_stage_[i]);
     for (int i = 0; i < 2; ++i) {
         std::swap(b.ring_pos[i], ring_pos_[i]);
         std::swap(b.ring_copied[i], ring_copied_[i]);
