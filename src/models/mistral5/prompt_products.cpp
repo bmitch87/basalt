@@ -314,7 +314,7 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
         static MxDeqScratch ms;
         static const bool use_w4_env = [] {
             const char* s = std::getenv("BASALT_M5_MX_W4");
-            return !s || std::atoi(s) != 0;
+            return s && std::atoi(s) != 0;
         }();
         const bool use_w4 = use_w4_env &&
                             (el.gu_type == 16 || el.gu_type == 17 || el.gu_type == 18 || el.gu_type == 19 ||
