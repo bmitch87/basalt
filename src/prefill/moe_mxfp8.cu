@@ -669,6 +669,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
         // coalesced 8B (uint2) store per lane (matching mx8_dense's RELU2 epilogue bit for bit).
         const float cap = a.relu2_cap;
         const bool cap16 = (cap == 16.0f);
+        const float inv_cap = cap16 ? 0.0625f : (1.0f / cap);
         const int64_t F = (int64_t) a.row_tiles * kBR;
         const int blk = rb * (kBR / 32) + warp_n;
         const bool aligned8 = (reinterpret_cast<uintptr_t>(a.mx_codes) & 7u) == 0u;
@@ -689,7 +690,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
 #pragma unroll
                     for (int e = 0; e < 2; ++e) {
                         const float x = acc[mt][r][2 * h + e];
-                        const float c = fmaxf(cap * fast_tanh(cap16 ? (x * 0.0625f) : (x / cap)), 0.0f);
+                        const float c = x > 0.0f ? cap * fast_tanh(x * inv_cap) : 0.0f;
                         const float sq = c * c;
                         v[2 * r + e] = sq;
                         amax = fmaxf(amax, sq);
