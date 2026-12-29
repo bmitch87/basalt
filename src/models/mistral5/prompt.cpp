@@ -178,11 +178,11 @@ bool PromptPath::init(std::string& err) {
     return open_bounce(err);
 }
 
-// Placement budget before sharing buffers (the staging apart).
-uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) {
+// Placement budget (before sharing buffers when `share` is false; the staging apart).
+uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows, bool share) {
     const int64_t R = rows, P = R * g.n_used;
-    uint64_t sum = prompt_work_bytes(g, rows, context, false);
-    sum += input_bytes(g, R, false);
+    uint64_t sum = prompt_work_bytes(g, rows, context, share);
+    sum += input_bytes(g, R, share);
     // Keep placement stable by budgeting the optional expert IDs even when the prompt omits them.
     sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 + 6 * 256;
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
@@ -190,8 +190,8 @@ uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) 
     return sum + 32 * kMiB;   // the allocations' granules
 }
 
-uint64_t PromptPath::reserve_bytes(const Geometry& g, int64_t context) {
-    return buffer_bytes(g, context, kHomeChunk) + kMargin;
+uint64_t PromptPath::reserve_bytes(const Geometry& g, int64_t context, bool share, int chunk) {
+    return buffer_bytes(g, context, chunk, share) + kMargin;
 }
 
 uint64_t PromptPath::work_bytes(int rows) const { return buffer_bytes(m_.geo(), m_.context(), rows); }
@@ -543,6 +543,13 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         }
         if (!lent && extra > 0) {   // the extra chunks' streams are only worth the room the card can give for them: one chunk fewer
             extra -= std::min<uint64_t>(extra, rows_ * pass_row_bytes(g));
+            round = -1;
+            continue;
+        }
+        if (!lent && banks_ > 1 && rows_ <= kKeepHomesChunk) {
+            banks_ = 1;
+            basalt::log::info("basalt mistral5", "prompt path: 1 staging bank (the card is %llu MiB short for 2)",
+                              (unsigned long long) (short_b >> 20));
             round = -1;
             continue;
         }

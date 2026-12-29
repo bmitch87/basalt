@@ -383,6 +383,7 @@ struct Sizing {
     uint64_t kv_per_token = 0, kv_host_bytes = 0;
     uint64_t slot = 0, prompt_room = 0;
     bool fill_prompt_room = false;   // copies beside the homes fill the idle prompt room
+    bool keep_homes = false;         // permanent VRAM homes: size reserve for shared layout and 1 staging bank
 };
 int verify_window_rows(const model::LoadRequest& req, int drafts);
 Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req,

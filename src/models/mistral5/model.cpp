@@ -287,7 +287,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     // (idea from #3131 by Amekn)
     if (pack_.geo.mtp_layers == 0 || req.spec < 2) pack_.experts.resize((size_t) pack_.geo.n_moe);
     cudaGetDevice(&device_);
-    kv_ = req.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
+    kv_ = req.kv == "nvfp4" ? KvFmt::Nvfp4 : req.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
     kv_host_vmm_ = req.kv_host_vmm && core::vmm::host_granularity() > 0;
     if (req.kv_host_vmm && !kv_host_vmm_)
         basalt::log::warn("basalt mistral5", "--kv-resident host requested, but host NUMA VMM is unavailable; using VRAM KV cells");
@@ -514,8 +514,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     s.diag_tier_vram = req.diag_tier_vram;
     s.diag_tier_frozen = req.diag_tier_frozen;
     // Pin as many experts as fit in VRAM as permanent homes so they are not duplicated into host RAM.
-    s.keep_homes = req.mmap_experts ||
-                   (req.gpus.mode == program::GpuMode::One && !req.resident_budget && req.diag_tier_ram < 0);
+    s.keep_homes = use_keep_homes(req);
     s.visit_reads = true;   // the doorbell's thread computes a window's misses, the lookups follow a window later (TierExperts)
     if (req.mmap_experts) {
         s.diag_tier_ram = 0;   // keep VRAM homes pinned, back all off-card experts directly from MappedFile (0 pinned RAM)
@@ -655,7 +654,8 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     if (tier_->main_card_homes() == 0) prompt_reserve_bytes_ = 0;
     if (prompt_reserve_bytes_ > 0) {
         const int max_off = tier_->most_off_without_ext((int) pack_.experts.size());
-        prompt_reserve_bytes_ += 2ull * (uint64_t) max_off * stage_slot_;
+        const uint64_t banks = use_keep_homes(flags_) ? 1ull : 2ull;
+        prompt_reserve_bytes_ += banks * (uint64_t) max_off * stage_slot_;
         basalt::log::info("basalt mistral5", "prompt reserve: %.0f MiB free above the VRAM reserve (%d expert%s a layer staged)",
                           (double) prompt_reserve_bytes_ / 1048576.0, max_off, max_off == 1 ? "" : "s");
     }

@@ -69,6 +69,7 @@ public:
     static constexpr int kMaxChunk = 16384;
     static_assert(kMaxChunk == kRoutedRows, "a routed read's host room is sized for a whole chunk");
     static constexpr int kHomeChunk = 8192;   // the chunk held beside the tier and elastic KV (as DeepSeek/ERNIE hold 8192)
+    static constexpr int kKeepHomesChunk = 4096;  // permanent-home reserve chunk (begin() still grows or shrinks as VRAM allows)
     static constexpr int kMinChunk = 512;
     static constexpr uint64_t kStageRoom = 32ull << 20;   // beside the staging's own bytes: its zeroed page and the allocation's granule
     static constexpr uint64_t kMargin = 256ull << 20;     // beside the path's own bytes: the products' launch scratch
@@ -80,9 +81,9 @@ public:
     /// choices keep a few hundred KiB).
     static uint64_t bytes(const Geometry&, int64_t) { return 0; }
     /// The device bytes of the prompt path's work buffers for a chunk of `rows` rows, beside its margin.
-    static uint64_t buffer_bytes(const Geometry& g, int64_t context, int rows);
-    /// The free device bytes held for at least kHomeChunk rows' buffers and margin (wider chunks use extra room).
-    static uint64_t reserve_bytes(const Geometry& g, int64_t context);
+    static uint64_t buffer_bytes(const Geometry& g, int64_t context, int rows, bool share = false);
+    /// The free device bytes held for at least `chunk` rows' buffers and margin (wider chunks use extra room).
+    static uint64_t reserve_bytes(const Geometry& g, int64_t context, bool share = false, int chunk = kHomeChunk);
 
     /// Before a read of `rows` more rows: the tier lends the room, the buffers (for up to kMaxChunk of them) and the
     /// staging open and the experts' tables are written. Already begun with buffers that wide, it only picks between a routed read

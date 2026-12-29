@@ -41,9 +41,19 @@ int verify_window_rows(const model::LoadRequest& req, int drafts) {
     return kRows;
 }
 
+namespace {
+
+bool use_keep_homes(const model::LoadRequest& req) {
+    return req.mmap_experts ||
+           (req.gpus.mode == program::GpuMode::One && !req.resident_budget && req.diag_tier_ram < 0);
+}
+
+}  // namespace
+
 Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req,
                   const std::vector<ExpertLayer>& layers, uint64_t free_b) {
     Sizing z;
+    z.keep_homes = use_keep_homes(req);
     z.slots = std::max(1, req.sessions);
     z.batch_rows = z.slots > 1 ? std::max(kRows, model::batch_window_rows(z.slots, drafts + 1, kBatchCap)) : 0;
     z.verify_rows = verify_window_rows(req, drafts);
