@@ -51,7 +51,8 @@ bool use_keep_homes(const model::LoadRequest& req) {
 }  // namespace
 
 Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req,
-                  const std::vector<ExpertLayer>& layers, uint64_t free_b) {
+                  const std::vector<ExpertLayer>& layers, uint64_t free_b, uint64_t host_avail,
+                  uint64_t vram_reserve_b) {
     Sizing z;
     z.keep_homes = use_keep_homes(req);
     z.slots = std::max(1, req.sessions);
@@ -88,12 +89,32 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
         z.slot = std::max(z.slot, aligned);
         one_each += aligned;
     }
+    z.fill_prompt_room = req.gpus.cards.size() <= 1;
     // One text session budgets the full KV beside homes. The image encoder can borrow copies, never fixed homes.
     if (req.vision || z.slots > 1 || req.gpus.cards.size() > 1 ||
-        core::policy::staging_possible(free_b, one_each, 2 * z.slot, g.n_expert))
-        z.prompt_room = PromptPath::reserve_bytes(g, context);
-        if (kv_host_vmm) z.prompt_room += (uint64_t) kv_row_bytes(kv) * (uint64_t) context + kKvStageMargin;
-    z.fill_prompt_room = req.gpus.cards.size() <= 1;
+        core::policy::staging_possible(free_b, one_each, 2ull * z.slot, g.n_expert)) {
+        const uint64_t kv_stage = kv_host_vmm ? (uint64_t) kv_row_bytes(kv) * (uint64_t) context + kKvStageMargin : 0;
+        z.prompt_room = PromptPath::reserve_bytes(g, context) + kv_stage;
+        // On single-GPU elastic-copy starts with large contexts (>= 128K), upgrade prompt_room to 16K chunks only when
+        // both VRAM (keeping >= 1/3 permanent homes) and RAM (remaining experts + host KV + embedding + ram_reserve +
+        // 4 GiB safety margin) have comfortable headroom. Elastic ext_ copies refill the idle room during decode.
+        if (z.keep_homes && z.fill_prompt_room && context >= 131072 && req.expert_cache <= 0 && host_avail > 0) {
+            const uint64_t room16 = PromptPath::reserve_bytes(g, context, false, PromptPath::kMaxChunk) + kv_stage;
+            const uint64_t fixed = z.need + vram_reserve_b + room16;
+            if (free_b > fixed) {
+                const uint64_t avail_vram = free_b - fixed;
+                const uint64_t base_stage = 2ull * (uint64_t) g.n_expert * z.slot;
+                const uint64_t step = one_each > 2ull * z.slot ? one_each - 2ull * z.slot : 1ull;
+                const uint64_t homes_n = avail_vram > base_stage
+                                             ? std::min<uint64_t>((uint64_t) g.n_expert, (avail_vram - base_stage) / step)
+                                             : 0;
+                const uint64_t ram_exp = (uint64_t) (g.n_expert - homes_n) * one_each;
+                const uint64_t embd_b = (uint64_t) g.n_vocab * (uint64_t) g.n_embd * 2ull;
+                const uint64_t ram_need = ram_exp + z.kv_host_bytes + embd_b + platform::ram_reserve() + (4ull << 30);
+                if (homes_n >= (uint64_t) (g.n_expert / 3) && host_avail >= ram_need) z.prompt_room = room16;
+            }
+        }
+    }
     return z;
 }
 

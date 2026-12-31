@@ -431,7 +431,9 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.weights = w_bytes + adapters.dense;
 
     const uint64_t free_b = c.free > c.weights + kContextBytes ? c.free - c.weights - kContextBytes : 0;
-    const Sizing sz = size_start(g, kv, mtp, drafts, want, req, experts, free_b);
+    platform::HostMemory sz_hm;
+    const uint64_t host_avail_sz = platform::host_available_memory(sz_hm) ? sz_hm.shared_room(true) : ask.host_available;
+    const Sizing sz = size_start(g, kv, mtp, drafts, want, req, experts, free_b, host_avail_sz, c.reserve);
     c.weights += vhead_bytes(g, experts, sz, req.expert_cache, free_b, c.reserve);
     const uint64_t available = c.free > c.weights ? c.free - c.weights : 0;
     if (!p.why.empty()) {

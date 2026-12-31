@@ -441,7 +441,10 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     // (a few allocation granules each beside). On non-TP2 VMM starts, the pool cap grows lazily across all slots up to
     // slots x context without displacing experts at start (Session::ensure). Unless the tier is frozen and cannot give
     // slots up, extra pages map as conversations grow.
-    const Sizing sz = size_start(g, kv_, mtp_, drafts_, want, req, pack_.experts, free_b);
+    platform::HostMemory sz_hm;
+    const uint64_t host_avail_sz = platform::host_available_memory(sz_hm) ? sz_hm.shared_room(true) : 0;
+    const Sizing sz = size_start(g, kv_, mtp_, drafts_, want, req, pack_.experts, free_b, host_avail_sz,
+                                 (uint64_t) reserve.mib * kMiB);
     slots_ = sz.slots;
     batch_rows_ = sz.batch_rows;
     verify_rows_ = sz.verify_rows;

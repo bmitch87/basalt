@@ -387,7 +387,8 @@ struct Sizing {
 };
 int verify_window_rows(const model::LoadRequest& req, int drafts);
 Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req,
-                  const std::vector<ExpertLayer>& layers, uint64_t free_b);
+                  const std::vector<ExpertLayer>& layers, uint64_t free_b, uint64_t host_avail = 0,
+                  uint64_t vram_reserve_b = 0);
 /// The main card bytes each tier arrangement leaves free (core::ExpertTier::Reserve).
 core::ExpertTier::Reserve tier_reserve(const Sizing& sizing);
 /// Card bytes of the verify head's 2-bit copy and scratch on one card, 0 when the start skips them: the head's shape has no
