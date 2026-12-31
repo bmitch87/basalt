@@ -31,6 +31,7 @@
 #include <algorithm>
 
 namespace basalt::models::mistral5 {
+void release_mx_deq_scratch();
 namespace bk = basalt::kernels;
 namespace mx = basalt::prefill::mxfp8;
 
@@ -283,6 +284,7 @@ void PromptPath::free_all() {
     // No transfer may outlive the scratch it uses, including the initial clear on an error path.
     if (copy_) cudaStreamSynchronize(copy_);
     if (kv_copy_) cudaStreamSynchronize(kv_copy_);
+    release_mx_deq_scratch();
     file_ring_.begin_pass();   // drops what an unfinished pass had read ahead
     file_on_ = false;
     for (void* p : bufs_.owned) cudaFree(p);
