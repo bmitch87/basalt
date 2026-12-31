@@ -543,26 +543,54 @@ uint8_t* PromptPath::stage_kv_begin(int layer, const uint8_t* src, int64_t chunk
                                     cudaStream_t st) {
     kv_copy_pending_ = false;
     if (!src || chunk_rows <= 0 || row_bytes == 0 || !kv_copy_ || !kv_src_ready_ || !kv_copied_) return nullptr;
-    const size_t need_bytes = (size_t) std::max(chunk_rows, pass_rows) * row_bytes;
+    size_t need_bytes = (size_t) std::max(chunk_rows, pass_rows) * row_bytes;
+    const size_t chunk_need = (size_t) chunk_rows * row_bytes;
     if (need_bytes > kv_stage_cap_) {
         if (kv_stage_loan_) return nullptr;   // a borrowed slice cannot be freed or resized here
-        if (kv_stage_) {
-            if (cudaStreamSynchronize(st) != cudaSuccess || cudaStreamSynchronize(kv_copy_) != cudaSuccess) return nullptr;
-            cudaFree(kv_stage_);
-            kv_stage_ = nullptr;
-            kv_stage_cap_ = 0;
-            kv_pass_layer_ = -1;
-            kv_pass_staged_ = 0;
-        }
         size_t free_b = 0, total_b = 0;
         if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return nullptr;
         const uint64_t keep = m_.tier()->free_floor() + kKvStageMargin;
-        if (free_b <= keep || need_bytes > free_b - keep) return nullptr;
-        if (cudaMalloc(&kv_stage_, need_bytes) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return nullptr;
+        const uint64_t avail = (free_b > keep ? free_b - keep : 0) + kv_stage_cap_;
+        if (need_bytes > avail) {
+            if (chunk_need <= avail && chunk_need > kv_stage_cap_) {
+                need_bytes = chunk_need;
+            } else if (chunk_need <= kv_stage_cap_) {
+                need_bytes = kv_stage_cap_;   // keep the existing buffer instead of dropping to direct PCIe reads
+            } else {
+                static bool warned = false;
+                if (!warned) {
+                    warned = true;
+                    basalt::log::warn("basalt mistral5",
+                                      "host KV staging unavailable at %lld rows (need %.0f MiB, %.0f MiB free above floor); "
+                                      "reading host KV over PCIe",
+                                      (long long) chunk_rows, (double) chunk_need / 1048576.0,
+                                      (double) avail / 1048576.0);
+                }
+                return nullptr;
+            }
         }
-        kv_stage_cap_ = need_bytes;
+        if (need_bytes > kv_stage_cap_) {
+            if (kv_stage_) {
+                if (cudaStreamSynchronize(st) != cudaSuccess || cudaStreamSynchronize(kv_copy_) != cudaSuccess) return nullptr;
+                cudaFree(kv_stage_);
+                kv_stage_ = nullptr;
+                kv_stage_cap_ = 0;
+                kv_pass_layer_ = -1;
+                kv_pass_staged_ = 0;
+            }
+            if (cudaMalloc(&kv_stage_, need_bytes) != cudaSuccess) {
+                (void) cudaGetLastError();
+                static bool warned_alloc = false;
+                if (!warned_alloc) {
+                    warned_alloc = true;
+                    basalt::log::warn("basalt mistral5",
+                                      "host KV staging cudaMalloc(%.0f MiB) failed; reading host KV over PCIe",
+                                      (double) need_bytes / 1048576.0);
+                }
+                return nullptr;
+            }
+            kv_stage_cap_ = need_bytes;
+        }
     }
     if (layer < 0 || layer != kv_pass_layer_) kv_pass_staged_ = 0;
     const int64_t from = std::min(kv_pass_staged_, chunk_rows);

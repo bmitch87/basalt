@@ -92,6 +92,7 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     if (req.vision || z.slots > 1 || req.gpus.cards.size() > 1 ||
         core::policy::staging_possible(free_b, one_each, 2 * z.slot, g.n_expert))
         z.prompt_room = PromptPath::reserve_bytes(g, context);
+        if (kv_host_vmm) z.prompt_room += (uint64_t) kv_row_bytes(kv) * (uint64_t) context + kKvStageMargin;
     z.fill_prompt_room = req.gpus.cards.size() <= 1;
     return z;
 }

@@ -6,6 +6,7 @@
 
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/idle_kv_recycle.hpp"
+#include "models/mistral5/kv_stage_plan.hpp"
 #include "models/mistral5/pass_plan.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
@@ -654,8 +655,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     if (tier_->main_card_homes() == 0) prompt_reserve_bytes_ = 0;
     if (prompt_reserve_bytes_ > 0) {
         const int max_off = tier_->most_off_without_ext((int) pack_.experts.size());
-        const uint64_t banks = use_keep_homes(flags_) ? 1ull : 2ull;
-        prompt_reserve_bytes_ += banks * (uint64_t) max_off * stage_slot_;
+        prompt_reserve_bytes_ += 2ull * (uint64_t) max_off * stage_slot_;
         basalt::log::info("basalt mistral5", "prompt reserve: %.0f MiB free above the VRAM reserve (%d expert%s a layer staged)",
                           (double) prompt_reserve_bytes_ / 1048576.0, max_off, max_off == 1 ? "" : "s");
     }
