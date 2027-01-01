@@ -1,6 +1,7 @@
 // ---- 3. the sparse MQA ------------------------------------------------------------------------------------------------
 // The value of element i of part (0 key, 1 value) of a host copy of a cache row.
 double kv_host(const uint8_t* row, int part, int i, KvFmt f) {
+    if (f == KvFmt::Nvfp4) return kv_nvfp4_host(row, part, i, e4m3);
     float s;
     std::memcpy(&s, row + 2 * kSdsaHeadDim + 4 * (part * 2 + (i >> 7)), 4);
     const uint8_t c = row[part * 256 + i];

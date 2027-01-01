@@ -32,6 +32,10 @@ __device__ __forceinline__ uint32_t pack_bf16(float lo, float hi) {
     const __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
     return *reinterpret_cast<const uint32_t*>(&v);
 }
+__device__ __forceinline__ uint32_t pack_f16(float lo, float hi) {
+    const __half2 v = __floats2half2_rn(lo, hi);
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
 __device__ __forceinline__ uint32_t smem_u32(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void ldsm_x2(uint32_t& r0, uint32_t& r1, const void* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(smem_u32(p)));
@@ -46,6 +50,11 @@ __device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], const void* p) {
 }
 __device__ __forceinline__ void mma_bf16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void mma_f16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
@@ -145,12 +154,27 @@ __device__ __forceinline__ void rotate_head(const float* src, float (&v)[8], int
     for (int i = 0; i < 8; ++i) v[i] *= 0.0625f;
 }
 
-__device__ __forceinline__ uint4 load_nvfp4(const uint8_t* row, int part, int e_off) {
-    const auto* w = reinterpret_cast<const uint32_t*>(row + part * 128 + e_off / 2);
-    return make_uint4(w[0], w[1], row[256 + part * 16 + e_off / 16], 0);
+__device__ __forceinline__ uint4 load_nvfp4(const uint8_t* row, int part, int e_off, bool aligned16) {
+    const uint8_t* p = row + part * 128 + e_off / 2;
+    uint32_t w0, w1;
+    if (aligned16) {
+        const uint2 w = *reinterpret_cast<const uint2*>(p);
+        w0 = w.x;
+        w1 = w.y;
+    } else {
+        const auto* w = reinterpret_cast<const uint32_t*>(p);
+        w0 = w[0];
+        w1 = w[1];
+    }
+    return make_uint4(w0, w1, row[256 + part * 16 + e_off / 16], 0);
 }
 
 __device__ __forceinline__ void unpack_nvfp4(uint4 raw, __nv_bfloat16* dst) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    // Hardware cvt.rn.f16x2.e2m1x2 + mul.rn.f16x2: exact in FP16, consumed directly by mma_f16.
+    *reinterpret_cast<uint4*>(dst) = bk::kv4_decode8(raw.x, raw.z);
+    *reinterpret_cast<uint4*>(dst + 8) = bk::kv4_decode8(raw.y, raw.z);
+#else
     const float s = bk::kv4_e4m3_value(raw.z) * 16384.f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -158,6 +182,7 @@ __device__ __forceinline__ void unpack_nvfp4(uint4 raw, __nv_bfloat16* dst) {
         reinterpret_cast<uint32_t*>(dst)[i] =
             pack_bf16(bk::kv4_e2m1_value14(b & 15) * s, bk::kv4_e2m1_value14(b >> 4) * s);
     }
+#endif
 }
 
 template <KvFmt F>
@@ -177,8 +202,8 @@ __device__ __forceinline__ RawTile<F> load_raw_part(const uint8_t* __restrict__ 
             r.a1b = load_u4_checked(p + 16, aligned16);
         }
     } else if constexpr (F == KvFmt::Nvfp4) {
-        if (k_idx0 >= 0) r.a0 = load_nvfp4(cache + (size_t) k_idx0 * rb, part, e_off);
-        if (k_idx1 >= 0) r.a1 = load_nvfp4(cache + (size_t) k_idx1 * rb, part, e_off);
+        if (k_idx0 >= 0) r.a0 = load_nvfp4(cache + (size_t) k_idx0 * rb, part, e_off, aligned16);
+        if (k_idx1 >= 0) r.a1 = load_nvfp4(cache + (size_t) k_idx1 * rb, part, e_off, aligned16);
     } else {
         const size_t boff = (size_t) (part * kSdsaHeadDim + e_off);
         if (k_idx0 >= 0) r.a0 = load_u4_checked(cache + (size_t) k_idx0 * rb + boff, aligned16);
@@ -239,6 +264,12 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
         return load_f4_checked(cache + (size_t) key * rb + 2 * kSdsaHeadDim, aligned16);
     };
 
+    constexpr bool kUseF16 =
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+        (F == KvFmt::Nvfp4);
+#else
+        false;
+#endif
     constexpr int kQRegs = (MAX_H == 8) ? 2 : 4;
     uint32_t qa[8][kQRegs];
     if constexpr (F == KvFmt::Nvfp4) {
@@ -257,16 +288,20 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
             if constexpr (F == KvFmt::Nvfp4) return sm.rotated[h][d];
             return qr[(size_t) h * kSdsaHeadDim + d];
         };
+        auto pack2 = [](float lo, float hi) {
+            if constexpr (kUseF16) return pack_f16(lo, hi);
+            return pack_bf16(lo, hi);
+        };
 #pragma unroll
         for (int ks = 0; ks < 8; ++ks) {
             const int d = grp * 128 + ks * 16 + 2 * t;
-            qa[ks][0] = pack_bf16(at(g, d), at(g, d + 1));
+            qa[ks][0] = pack2(at(g, d), at(g, d + 1));
             if constexpr (MAX_H == 8) {
-                qa[ks][1] = pack_bf16(at(g, d + 8), at(g, d + 9));
+                qa[ks][1] = pack2(at(g, d + 8), at(g, d + 9));
             } else {
-                qa[ks][1] = pack_bf16(at(g + 8, d), at(g + 8, d + 1));
-                qa[ks][2] = pack_bf16(at(g, d + 8), at(g, d + 9));
-                qa[ks][3] = pack_bf16(at(g + 8, d + 8), at(g + 8, d + 9));
+                qa[ks][1] = pack2(at(g + 8, d), at(g + 8, d + 1));
+                qa[ks][2] = pack2(at(g, d + 8), at(g, d + 9));
+                qa[ks][3] = pack2(at(g + 8, d + 8), at(g + 8, d + 9));
             }
         }
     }
@@ -305,9 +340,11 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
                 ldsm_x2(b0, b1, &sm.kv[wq * 8 + (lane & 7)][grp * 128 + ks * 16 + ((lane >> 3) & 1) * 8]);
                 if constexpr (MAX_H == 8) {
                     const uint32_t a4[4] = {qa[ks][0], 0u, qa[ks][1], 0u};
-                    mma_bf16(acc, a4, b0, b1);
+                    if constexpr (kUseF16) mma_f16(acc, a4, b0, b1);
+                    else mma_bf16(acc, a4, b0, b1);
                 } else {
-                    mma_bf16(acc, qa[ks], b0, b1);
+                    if constexpr (kUseF16) mma_f16(acc, qa[ks], b0, b1);
+                    else mma_bf16(acc, qa[ks], b0, b1);
                 }
             }
             const int kk = wq * 8 + 2 * t;
@@ -340,8 +377,14 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
                 for (int e = 0; e < 2; ++e) {
                     const float pv = sv[e] == -INFINITY ? 0.f : expf(sv[e] - mn);
                     ps += pv;
-                    sm.p[0][h][kp + e] = __float2bfloat16_rn(pv * sm.vs[0][kp + e]);
-                    sm.p[1][h][kp + e] = __float2bfloat16_rn(pv * sm.vs[1][kp + e]);
+                    if constexpr (kUseF16) {
+                        const __half ph = __float2half_rn(pv);
+                        *reinterpret_cast<__half*>(&sm.p[0][h][kp + e]) = ph;
+                        *reinterpret_cast<__half*>(&sm.p[1][h][kp + e]) = ph;
+                    } else {
+                        sm.p[0][h][kp + e] = __float2bfloat16_rn(pv * sm.vs[0][kp + e]);
+                        sm.p[1][h][kp + e] = __float2bfloat16_rn(pv * sm.vs[1][kp + e]);
+                    }
                 }
 #pragma unroll
                 for (int o2 = 8; o2; o2 >>= 1) ps += __shfl_xor_sync(0xffffffffu, ps, o2);
@@ -392,11 +435,13 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
                     ldsm_x2_t(b0, b1, &sm.kv[ks * 16 + (lane & 15)][grp * 128 + wq * 32 + j * 8]);
                     if constexpr (MAX_H == 8) {
                         float oc[4] = {o[j][0], o[j][1], 0.f, 0.f};
-                        mma_bf16(oc, pa, b0, b1);
+                        if constexpr (kUseF16) mma_f16(oc, pa, b0, b1);
+                        else mma_bf16(oc, pa, b0, b1);
                         o[j][0] = oc[0];
                         o[j][1] = oc[1];
                     } else {
-                        mma_bf16(o[j], pa, b0, b1);
+                        if constexpr (kUseF16) mma_f16(o[j], pa, b0, b1);
+                        else mma_bf16(o[j], pa, b0, b1);
                     }
                 }
             }
@@ -501,7 +546,7 @@ __device__ void merge_stage(const int32_t* __restrict__ pos, int heads, int top_
     float val = O / L;
     if constexpr (Rotate) {
         __shared__ float xs[kSdsaHeadDim];
-        val = bk::kv4_hadamard256(val, xs, d);
+        val = kv4_hadamard256_fast(val, xs, d);
     }
     if constexpr (Q8) {
         const size_t blk_idx = ((size_t) r * heads + h) * (kSdsaHeadDim / 32) + (size_t) (d >> 5);

@@ -44,14 +44,19 @@ void test_store_batch(KvFmt fmt) {
         double abs = 0, rel = 0;
         for (int r = 0; r < rows; ++r) {
             const auto* row = bytes.data() + (((r + rows) % slots) * R + pos[r]) * cs;
-            for (int i = 0; i < 2 * D; ++i) {
-                const double value = input[r * ld + i];
-                const double e = std::abs(kv_host(row, i / D, i % D, fmt) - value);
-                abs = std::max(abs, e);
-                if (value) rel = std::max(rel, e / std::abs(value));
+            for (int part = 0; part < 2; ++part) {
+                double got_v[D];
+                for (int i = 0; i < D; ++i) got_v[i] = kv_host(row, part, i, fmt);
+                if (fmt == KvFmt::Nvfp4) hadamard256(got_v);
+                for (int i = 0; i < D; ++i) {
+                    const double value = input[r * ld + part * D + i];
+                    const double e = std::abs(got_v[i] - value);
+                    abs = std::max(abs, e);
+                    if (value) rel = std::max(rel, e / std::abs(value));
+                }
             }
         }
-        expect(abs < (fmt == KvFmt::Fp8 ? 0.13 : 0.008), "sdsa_store_batch: KV rounding");
+        expect(abs < (fmt == KvFmt::Nvfp4 ? 1.25 : fmt == KvFmt::Fp8 ? 0.13 : 0.008), "sdsa_store_batch: KV rounding");
         const double us = time_us(store, 100);
         const double traffic = (double) rows * ((2 * D + Q + K + Q + H) * 4 + (int) kv_row_bytes(fmt) + (int) kIdxRowBytes);
         std::printf("sdsa_store_batch fmt=%d rows=%d: KV vs FP64 max abs %.3e relative %.3e, %.2f us (%.1f GB/s)\n",

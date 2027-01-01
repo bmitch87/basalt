@@ -428,7 +428,7 @@ void bench_rows_tc(cudaStream_t st) {
     float *dk = dev(rnd((size_t) n_keys * kSdsaHeadDim, -2.f, 2.f, 501)), *dv = dev(rnd((size_t) n_keys * kSdsaHeadDim, -2.f, 2.f, 502));
     float *dq = dev(rnd((size_t) 2048 * 16 * kSdsaHeadDim, -1.f, 1.f, 503)), *dout = zeros<float>((size_t) 2048 * 16 * kSdsaHeadDim);
     int32_t *d_all = dev(all_pos), *d_pos = dev(pos_h), *d_sel = dev(sel_h);
-    for (KvFmt fmt : {KvFmt::Int8, KvFmt::Fp8}) {
+    for (KvFmt fmt : {KvFmt::Int8, KvFmt::Fp8, KvFmt::Nvfp4}) {
         SdsaCache c{}; c.fmt = fmt; c.kv = zeros<uint8_t>((size_t) n_keys * kv_row_bytes(fmt));
         kv_store(dk, dv, kSdsaHeadDim, d_all, (int) n_keys, c, st);
         for (int H : {8, 16}) for (int R : {1024, 2048}) {
@@ -443,8 +443,8 @@ void bench_rows_tc(cudaStream_t st) {
             }
             std::sort(ms_v.begin(), ms_v.end());
             const double med = ms_v[10], tflops = (double) R * 4.0 * H * kTop * kSdsaHeadDim / (med * 1e9);
-            std::printf("BENCH_ROWS fmt=%-4s H=%-2d R=%-4d k=%lld nk=%d  %7.3f ms (%5.1f TFLOP/s eff)\n",
-                        fmt == KvFmt::Int8 ? "int8" : "fp8", H, R, (long long) n_keys, kTop, med, tflops);
+            std::printf("BENCH_ROWS fmt=%-5s H=%-2d R=%-4d k=%lld nk=%d  %7.3f ms (%5.1f TFLOP/s eff)\n",
+                        fmt == KvFmt::Int8 ? "int8" : fmt == KvFmt::Fp8 ? "fp8" : "nvfp4", H, R, (long long) n_keys, kTop, med, tflops);
         }
         cudaFree(c.kv);
     }

@@ -4,9 +4,10 @@
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/throw.hpp"
+#include "sdsa_nvfp4.cuh"
 #include "sdsa_attend.cuh"
 #include "sdsa_attend_tc.cuh"
-#include "sdsa_nvfp4.cuh"
+#include "sdsa_attend_tc_nvfp4.cuh"
 #include "sdsa_sampled.cuh"
 #include "sdsa_topk.cuh"
 
@@ -164,6 +165,8 @@ __global__ void store_batch_kernel(const float* kv, int64_t ld, const float* q, 
     bk::pdl_wait();
     if (blockIdx.y) {
         idx_prepare_stage(q, kw, ld_kw, kn, kb, eps, pos, heads, scale, row_idx[blockIdx.x], is, qf, qw);
+    } else if (fmt == (int) KvFmt::Nvfp4) {
+        kv_store_nvfp4_stage(kv, kv + kSdsaHeadDim, ld, pos, row_kv[blockIdx.x], cs);
     } else if (threadIdx.x < 128) {
         kv_store_stage(kv, kv + kSdsaHeadDim, ld, pos, row_kv[blockIdx.x], cs, fmt);
     }
@@ -365,7 +368,7 @@ __global__ void __launch_bounds__(kAttnThreads, 2) attend_rows_small_kernel(
     const int32_t nk = n > top_k ? top_k : n;
     constexpr bool kCanTc = (F == KvFmt::Int8)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-                            || (F == KvFmt::Fp8)
+                            || (F == KvFmt::Fp8) || (F == KvFmt::Nvfp4)
 #endif
         ;
     if constexpr (kCanTc) {
@@ -531,7 +534,8 @@ void sdsa_store_batch(const float* kv, int64_t ld, const float* q, const float* 
                       float* qf, float* qw, void* stream) {
     if (rows <= 0) return;
     if (heads > kIdxMaxHeads) basalt::throw_runtime("mistral5 sdsa_store_batch: too many indexer heads");
-    const int threads = std::max(128, 32 * (heads + 1));
+    const int min_kv_threads = layout.fmt == KvFmt::Nvfp4 ? 256 : 128;
+    const int threads = std::max(min_kv_threads, 32 * (heads + 1));
     bk::launch_pdl(store_batch_kernel, dim3(rows, 2), dim3(threads), 0, (cudaStream_t) stream, kv, ld, q, kw, ld_kw,
                    k_norm, k_bias, eps, pos, heads, head_scale, kv_stride(layout), idx_stride(layout), (int) layout.fmt,
                    row_kv, row_idx, qf, qw);
@@ -708,7 +712,21 @@ void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const in
     const bool h8 = heads <= 8;
     switch (c.fmt) {
         case KvFmt::Nvfp4:
-            attend_rows_kernel<KvFmt::Nvfp4><<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs, out, 0);
+            if (h8) {
+                if (launch_attend_rows_tc_nvfp4<8>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, cs, out, st))
+                    attend_rows_small_kernel<KvFmt::Nvfp4, 8><<<(unsigned) rows, kAttnThreads, 0, st>>>(
+                        q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs, out, 0);
+                else
+                    attend_rows_kernel<KvFmt::Nvfp4, 8><<<(unsigned) rows, kAttnThreads, 0, st>>>(
+                        q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs, out, 0);
+            } else {
+                if (launch_attend_rows_tc_nvfp4<kSdsaMaxHeads>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, cs, out, st))
+                    attend_rows_small_kernel<KvFmt::Nvfp4, kSdsaMaxHeads><<<(unsigned) rows, kAttnThreads, 0, st>>>(
+                        q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs, out, 0);
+                else
+                    attend_rows_kernel<KvFmt::Nvfp4, kSdsaMaxHeads><<<(unsigned) rows, kAttnThreads, 0, st>>>(
+                        q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs, out, 0);
+            }
             break;
         case KvFmt::Fp8:
             if (h8) launch_attend_rows_tc<KvFmt::Fp8, 8>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, cs, out, st);
